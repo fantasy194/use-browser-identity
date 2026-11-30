@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "browser-identity": {
+      "command": "python",
+      "args": ["-B", "./bridge/mcp_server.py"],
+      "cwd": "."
+    }
+  }
+}

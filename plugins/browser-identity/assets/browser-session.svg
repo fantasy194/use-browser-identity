@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="使用浏览器登录态">
+  <mask id="browser-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="96" height="96">
+    <rect width="96" height="96" fill="#fff"/>
+    <circle cx="64" cy="63" r="21" fill="#000"/>
+  </mask>
+  <rect width="96" height="96" rx="22" fill="#E0F5EA"/>
+  <!-- 浏览器窗口 -->
+  <g mask="url(#browser-cut)">
+    <rect x="16" y="19" width="60" height="54" rx="10" fill="#23A26D"/>
+    <path d="M16 35 H76 V63 A10 10 0 0 1 66 73 H26 A10 10 0 0 1 16 63 Z" fill="#8FD9B6"/>
+    <circle cx="25" cy="27" r="2.75" fill="#FFFFFF"/>
+    <circle cx="34" cy="27" r="2.75" fill="#FFFFFF"/>
+    <circle cx="43" cy="27" r="2.75" fill="#FFFFFF"/>
+  </g>
+  <!-- 用户徽标：登录身份 -->
+  <circle cx="64" cy="63" r="17" fill="#12603F"/>
+  <circle cx="64" cy="57.5" r="5.75" fill="#FFFFFF"/>
+  <path d="M53.5 72.5 C54 67 58.2 65 64 65 C69.8 65 74 67 74.5 72.5 C71.7 75.3 68 77 64 77 C60 77 56.3 75.3 53.5 72.5 Z" fill="#FFFFFF"/>
+</svg>

@@ -1,0 +1,12 @@
+{
+  "name": "browser-identity-local",
+  "interface": { "displayName": "本地浏览器工具" },
+  "plugins": [
+    {
+      "name": "browser-identity",
+      "source": { "source": "local", "path": "./plugins/browser-identity" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

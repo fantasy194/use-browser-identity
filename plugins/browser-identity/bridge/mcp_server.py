@@ -1,0 +1,134 @@
+"""Minimal stdio MCP server for requesting local browser actions."""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+
+import queue_store
+
+
+PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+TOOLS = [
+    {
+        "name": "request_browser_action",
+        "description": (
+            "Request a Chrome action using an existing browser session. "
+            "inspect returns storage counts and whether a script-visible cookie exists; "
+            "open opens a same-origin path; check returns the HTTP status of a same-origin GET; "
+            "count returns the number of elements in a JSON array or an object with an items array. "
+            "Poll browser_action_result with the returned request id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string", "description": "Hostname or HTTPS origin. HTTP is supported for loopback."},
+                "action": {"type": "string", "enum": ["inspect", "open", "check", "count"]},
+                "path": {"type": "string", "description": "Same-origin absolute path, optionally with a query string."},
+            },
+            "required": ["host", "action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_action_result",
+        "description": "Retrieve the status and sanitized result of a previously requested browser action.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Request id returned by request_browser_action."},
+                "wait_seconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 20,
+                    "description": "Optionally wait for a terminal state before returning (default 0).",
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _call_tool(params: object) -> dict:
+    if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
+        raise ValueError("invalid tool call")
+    name = params.get("name")
+    arguments = params.get("arguments", {})
+    if name == "request_browser_action":
+        if not {"host", "action"}.issubset(arguments) or not set(arguments).issubset({"host", "action", "path"}):
+            raise ValueError("request_browser_action requires host and action, and accepts path")
+        result = queue_store.request(arguments["host"], arguments["action"], arguments.get("path"))
+    elif name == "browser_action_result":
+        if "id" not in arguments or not set(arguments).issubset({"id", "wait_seconds"}):
+            raise ValueError("browser_action_result requires id and accepts wait_seconds")
+        wait = arguments.get("wait_seconds", 0)
+        if type(wait) is not int or not 0 <= wait <= 20:
+            raise ValueError("wait_seconds must be an integer from 0 to 20")
+        deadline = time.monotonic() + wait
+        while True:
+            result = queue_store.result(arguments["id"])
+            remaining = deadline - time.monotonic()
+            if result["state"] not in ("pending", "claimed") or remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
+    else:
+        raise ValueError("unknown tool")
+    return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+
+
+def dispatch(message: object) -> dict | None:
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    if "id" not in message:
+        return None
+    request_id = message["id"]
+    method = message["method"]
+    params = message.get("params", {})
+    try:
+        if method == "initialize":
+            if not isinstance(params, dict):
+                raise ValueError("invalid initialize parameters")
+            version = params.get("protocolVersion")
+            result = {
+                "protocolVersion": version if version in SUPPORTED_VERSIONS else PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "browser-identity", "version": "0.1.0"},
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": TOOLS}
+        elif method == "tools/call":
+            try:
+                result = _call_tool(params)
+            except ValueError as exc:
+                result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+        else:
+            return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}}
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+    except ValueError as exc:
+        return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": str(exc)}}
+    except Exception:
+        return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
+
+
+def main() -> None:
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    for line in sys.stdin:
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        else:
+            response = dispatch(message)
+        if response is not None:
+            print(json.dumps(response, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+if __name__ == "__main__":
+    main()

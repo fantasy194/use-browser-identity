@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>使用浏览器身份</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="common.js" defer></script>
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <img src="icons/48.png" width="40" height="40" alt="">
+      <div>
+        <h1>使用浏览器身份</h1>
+        <p>在当前标签页处理 Codex 请求</p>
+      </div>
+    </header>
+
+    <section class="card" aria-live="polite">
+      <p id="status" class="status">正在检查请求…</p>
+      <div id="request" hidden>
+        <div class="row"><span>站点</span><strong id="origin"></strong></div>
+        <div class="row"><span>操作</span><strong id="action"></strong></div>
+        <div class="row" id="path-row"><span>路径</span><strong id="path"></strong></div>
+        <p id="detail" class="detail"></p>
+        <div class="buttons">
+          <button id="approve" type="button">允许并执行</button>
+          <button id="reject" class="secondary" type="button">拒绝</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "browser-identity",
+  "version": "0.1.0",
+  "description": "在用户选定的 Chrome 标签页内复用站点登录态。",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "使用浏览器身份",
+        "shortDescription": "使用已登录的 Chrome 访问页面和接口",
+        "category": "Productivity",
+        "capabilities": ["Interactive"],
+        "defaultPrompt": ["使用浏览器身份检查指定站点的会话概况。"],
+        "logo": "./assets/browser-session.svg",
+        "composerIcon": "./assets/browser-session.svg"
+      }
+    }
+  }
+}
