@@ -45,6 +45,11 @@ class BridgeTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 queue_store.validate_path(invalid)
         self.assertEqual(queue_store.validate_path("/api/items?q=hello"), "/api/items?q=hello")
+        self.assertEqual(queue_store.request("portal.example", "inspect")["path"], "/")
+        self.assertEqual(queue_store.request("portal.example", "inspect", "/account/settings")["path"], "/account/settings")
+        for invalid in ("//evil.example/", "/\\evil.example/", "https://evil.example/"):
+            with self.subTest(inspect_path=invalid), self.assertRaises(ValueError):
+                queue_store.request("portal.example", "inspect", invalid)
         route = "/app/#/orders?state=open"
         self.assertEqual(queue_store.request("portal.example", "open", route)["path"], route)
         with self.assertRaises(ValueError):
@@ -61,6 +66,22 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(queue_store.result(second["id"])["state"], "claimed")
         self.assertTrue(queue_store.reject(first["id"]))
         self.assertEqual(queue_store.result(first["id"])["state"], "rejected")
+
+    def test_non_loopback_http_is_limited_to_saved_site_actions(self):
+        for action in ("cookies", "inspect"):
+            with self.subTest(action=action):
+                job = queue_store.request("http://intranet.example:8080", action, "/account")
+                self.assertEqual(job["origin"], "http://intranet.example:8080")
+                self.assertEqual(queue_store.peek("http://INTRANET.example:8080")["id"], job["id"])
+                self.assertTrue(queue_store.reject(job["id"]))
+        self.assertEqual(queue_store.request("intranet.example", "cookies")["origin"], "https://intranet.example")
+        for action in ("open", "check", "count"):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                queue_store.request("http://intranet.example", action)
+        for action in ("cookies", "inspect", "open", "check", "count"):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                queue_store.request("ftp://intranet.example", action)
+        self.assertEqual(queue_store.request("http://127.0.0.1:8080", "check")["origin"], "http://127.0.0.1:8080")
 
     def test_claim_is_single_consumer_and_expiry_is_enforced(self):
         request = queue_store.request("example.com", "inspect")
@@ -85,6 +106,75 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(queue_store.finish(request["id"], value))
         self.assertEqual(queue_store.result(request["id"])["result"], value)
         self.assertFalse(queue_store.finish(request["id"], value))
+
+    def test_inspect_metadata_supports_tabs_and_unavailable_counts(self):
+        values = [
+            {"cookieCount": 3, "httpOnlyCookieCount": 2, "localStorageCount": 4, "sessionStorageCount": 1, "storageSource": "existing_tab"},
+            {"cookieCount": 0, "httpOnlyCookieCount": 0, "localStorageCount": 2, "sessionStorageCount": None, "storageSource": "temporary_tab"},
+            {"cookieCount": None, "httpOnlyCookieCount": None, "localStorageCount": None, "sessionStorageCount": None, "storageSource": "unavailable"},
+        ]
+        for value in values:
+            with self.subTest(value=value):
+                job = queue_store.request("example.com", "inspect")
+                queue_store.claim(job["id"])
+                self.assertTrue(queue_store.finish(job["id"], value))
+                self.assertEqual(queue_store.result(job["id"])["result"], value)
+
+    def test_cookie_only_request_validates_scope_and_count_metadata(self):
+        job = queue_store.request("example.com", "cookies", "/account")
+        self.assertEqual(job["origin"], "https://example.com")
+        self.assertEqual(job["path"], "/account")
+        self.assertEqual(queue_store.request("example.com", "cookies")["path"], "/")
+        with self.assertRaises(ValueError):
+            queue_store.request("example.com", "cookies", "//evil.example/")
+        queue_store.claim(job["id"])
+        for value in (
+            {"cookieCount": 1, "httpOnlyCookieCount": 2},
+            {"cookieCount": -1, "httpOnlyCookieCount": 0},
+            {"cookieCount": True, "httpOnlyCookieCount": 0},
+            {"cookieCount": 1, "httpOnlyCookieCount": 0, "cookieNames": ["secret"]},
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                queue_store.finish(job["id"], value)
+        result = {"cookieCount": 2, "httpOnlyCookieCount": 1}
+        self.assertTrue(queue_store.finish(job["id"], result))
+        self.assertEqual(queue_store.result(job["id"])["result"], result)
+        unavailable = queue_store.request("example.com", "cookies")
+        queue_store.claim(unavailable["id"])
+        self.assertTrue(queue_store.finish(unavailable["id"], {"cookieCount": None, "httpOnlyCookieCount": None}))
+
+    def test_inspect_metadata_rejects_inconsistent_counts_and_extra_fields(self):
+        job = queue_store.request("example.com", "inspect")
+        queue_store.claim(job["id"])
+        value = {"cookieCount": 2, "httpOnlyCookieCount": 1, "localStorageCount": 0, "sessionStorageCount": None, "storageSource": "temporary_tab"}
+        changes = [
+            {"httpOnlyCookieCount": 3},
+            {"cookieCount": -1},
+            {"localStorageCount": True},
+            {"sessionStorageCount": 0},
+            {"storageSource": "other"},
+            {"cookieNames": ["secret"]},
+        ]
+        for change in changes:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                queue_store.finish(job["id"], {**value, **change})
+        self.assertEqual(queue_store.result(job["id"])["state"], "claimed")
+        self.assertTrue(queue_store.finish(job["id"], value))
+
+    def test_completed_legacy_inspection_remains_readable(self):
+        job = queue_store.request("example.com", "inspect")
+        old_result = {"cookieVisible": True, "localStorageCount": 2, "sessionStorageCount": 1}
+        database = sqlite3.connect(Path(self.directory.name) / "queue.sqlite3")
+        try:
+            with database:
+                database.execute(
+                    "UPDATE jobs SET state = 'completed', result = ? WHERE id = ?",
+                    (json.dumps(old_result), job["id"]),
+                )
+        finally:
+            database.close()
+        response = mcp_server._call_tool({"name": "browser_action_result", "arguments": {"id": job["id"]}})
+        self.assertEqual(json.loads(response["content"][0]["text"])["result"], old_result)
 
     def test_last_second_approval_has_time_to_return_a_receipt(self):
         job = queue_store.request("portal.example", "check")

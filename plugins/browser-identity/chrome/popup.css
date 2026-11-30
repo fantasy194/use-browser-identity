@@ -8,11 +8,15 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { width: 356px; margin: 0; }
+body.panel { width: auto; min-height: 100vh; }
+body.panel main { width: min(100%, 480px); margin: 12vh auto 0; padding: 24px; }
 main { padding: 20px; }
 header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
 header img { flex: none; }
 h1 { font-size: 16px; line-height: 1.3; margin: 0 0 4px; }
 header p { color: #69758b; font-size: 12px; margin: 0; }
+.tools { display: flex; gap: 12px; margin: -4px 0 14px; }
+.tools button { flex: initial; min-height: auto; padding: 0; background: transparent; color: #1e5acb; font-size: 12px; }
 .card { padding: 16px; border: 1px solid #e0e6f0; border-radius: 12px; background: white; }
 .status { margin: 0; color: #59677e; font-size: 13px; line-height: 1.55; }
 .status.error { color: #a42f3a; }

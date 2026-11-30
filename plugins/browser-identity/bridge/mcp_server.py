@@ -16,17 +16,23 @@ TOOLS = [
         "name": "request_browser_action",
         "description": (
             "Request a Chrome action using an existing browser session. "
-            "inspect returns storage counts and whether a script-visible cookie exists; "
-            "open opens a same-origin path; check returns the HTTP status of a same-origin GET; "
-            "count returns the number of elements in a JSON array or an object with an items array. "
+            "cookies reports counts of stored cookies matching the selected URL without loading a page. Counts are permission-scoped; parent-domain cookies can be hidden with a child-host grant. "
+            "inspect reports total and HttpOnly cookie counts, localStorage and sessionStorage counts, "
+            "and whether storage was read from an existing tab, a temporary tab, or was unavailable. "
+            "For cookies and inspect, path selects the URL used to match cookies and defaults to /. "
+            "Counts can be null when unavailable, and sessionStorage is available only from an existing tab. "
+            "Cookie names, values, headers, and storage contents are not returned. "
+            "An older extension may instead return cookieVisible and storage counts. "
+            "open visits a path on the requested origin; check issues a background GET to that origin and returns the HTTP status; "
+            "count performs a background GET and returns the length of a JSON array or items array. No target tab is needed for cookies, check or count. "
             "Poll browser_action_result with the returned request id."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "host": {"type": "string", "description": "Hostname or HTTPS origin. HTTP is supported for loopback."},
-                "action": {"type": "string", "enum": ["inspect", "open", "check", "count"]},
-                "path": {"type": "string", "description": "Same-origin absolute path, optionally with a query string."},
+                "host": {"type": "string", "description": "Hostname or origin, defaulting to HTTPS. HTTP is accepted for cookies and inspect, or for loopback hosts with any action."},
+                "action": {"type": "string", "enum": ["cookies", "inspect", "open", "check", "count"]},
+                "path": {"type": "string", "description": "Same-origin absolute path, optionally with a query string. For cookies and inspect it selects the cookie URL; defaults to /."},
             },
             "required": ["host", "action"],
             "additionalProperties": False,
@@ -96,7 +102,7 @@ def dispatch(message: object) -> dict | None:
             result = {
                 "protocolVersion": version if version in SUPPORTED_VERSIONS else PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "browser-identity", "version": "0.1.0"},
+                "serverInfo": {"name": "browser-identity", "version": "0.2.0"},
             }
         elif method == "ping":
             result = {}

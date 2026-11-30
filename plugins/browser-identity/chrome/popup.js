@@ -10,11 +10,15 @@ const elements = {
   pathRow: document.getElementById("path-row"),
   detail: document.getElementById("detail"),
   approve: document.getElementById("approve"),
-  reject: document.getElementById("reject")
+  reject: document.getElementById("reject"),
+  openPanel: document.getElementById("open-panel"),
+  refresh: document.getElementById("refresh")
 };
 
 let selectedTabId;
+let selectedWindowId;
 let displayedJob;
+let needsPermission = false;
 
 function setStatus(message, kind = "") {
   elements.status.textContent = message;
@@ -32,37 +36,36 @@ async function send(message) {
   return response;
 }
 
-async function currentTabMatches(job) {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || tab.id !== selectedTabId || typeof tab.url !== "string") return false;
-  try {
-    return new URL(tab.url).origin === job.origin;
-  } catch {
-    return false;
-  }
-}
-
 function describe(job) {
   const descriptions = {
-    inspect: ["检查会话概况", "读取当前页面可见 Cookie 是否存在，以及 localStorage 和 sessionStorage 的条目数量。"],
-    check: ["检查接口", "通过当前页面发送同源 GET 请求，携带浏览器会话并返回状态码。"],
-    count: ["统计接口结果", "通过当前页面发送同源 GET 请求，返回 JSON 数组或 items 数组的条目数量。"],
-    open: ["打开网页", "使用当前浏览器会话在当前标签页打开该路径。"]
+    inspect: ["检查会话概况", "返回授权范围内的 Cookie 和存储条目数量。若没有已打开的同源页面，会临时加载站点首页并关闭后台标签页。"],
+    cookies: ["检查 Cookie", "返回授权范围内匹配路径的 Cookie 数量。"],
+    check: ["检查接口", "发送 GET 请求，携带浏览器会话并返回状态码。"],
+    count: ["统计接口结果", "发送 GET 请求，返回 JSON 数组或 items 数组的条目数量。"],
+    open: ["打开网页", "使用浏览器会话在同源原标签页或新标签页打开该路径。"]
   };
   elements.origin.textContent = job.origin;
   elements.action.textContent = descriptions[job.action][0];
   elements.detail.textContent = descriptions[job.action][1];
-  elements.pathRow.hidden = job.action === "inspect";
+  elements.pathRow.hidden = ["inspect", "cookies"].includes(job.action) && job.path === "/";
   elements.path.textContent = job.path || "";
 }
 
 async function initialize() {
   try {
+    displayedJob = undefined;
+    elements.request.hidden = true;
+    setBusy(false);
+    setStatus("正在检查请求…");
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    selectedTabId = tab?.id;
-    const tabOrigin = BrowserIdentity.originForTab(tab?.url);
-    let response = tabOrigin ? await send({ op: "peek", origin: tabOrigin }) : { job: null };
-    if (!response.job) response = await send({ op: "peek" });
+    const current = await chrome.tabs.getCurrent();
+    const window = await chrome.windows.getCurrent();
+    const params = new URL(location.href).searchParams;
+    selectedTabId = params.has("sourceTabId") ? Number(params.get("sourceTabId")) : tab?.id;
+    selectedWindowId = window.id;
+    elements.openPanel.hidden = Boolean(current);
+    document.body.classList.toggle("panel", Boolean(current));
+    const response = await send({ op: "peek" });
     if (!response.job) {
       setStatus("当前没有等待处理的请求。");
       return;
@@ -70,11 +73,13 @@ async function initialize() {
     displayedJob = BrowserIdentity.validateJob(response.job);
     describe(displayedJob);
     elements.request.hidden = false;
-    if (await currentTabMatches(displayedJob)) {
-      setStatus("请确认以下请求。");
-    } else {
-      setStatus("请先切换到该站点的标签页，再重新打开扩展。", "error");
+    if (window.incognito || chrome.extension.inIncognitoContext) {
+      setStatus("请在普通浏览窗口中处理此请求。", "error");
       elements.approve.disabled = true;
+    } else {
+      needsPermission = !(await chrome.permissions.contains(BrowserIdentity.permissionRequest(displayedJob)));
+      elements.approve.textContent = needsPermission ? "继续授权" : "允许并执行";
+      setStatus("请确认以下请求。");
     }
   } catch {
     setStatus("无法连接本机组件或读取请求，请检查安装后重试。", "error");
@@ -85,17 +90,29 @@ elements.approve.addEventListener("click", async () => {
   if (!displayedJob) return;
   setBusy(true);
   try {
+    if (needsPermission) {
+      const params = new URLSearchParams({
+        id: displayedJob.id,
+        origin: displayedJob.origin,
+        sourceTabId: String(selectedTabId),
+        sourceWindowId: String(selectedWindowId)
+      });
+      await chrome.tabs.create({ url: `${chrome.runtime.getURL("approval.html")}?${params}` });
+      elements.request.hidden = true;
+      setStatus("请在打开的授权页面继续。");
+      return;
+    }
     // The worker owns the complete claimed operation, including the receipt.
-    const outcome = await chrome.runtime.sendMessage({ type: "execute", tabId: selectedTabId, job: displayedJob });
+    const outcome = await chrome.runtime.sendMessage({ type: "execute", tabId: selectedTabId, windowId: selectedWindowId, job: displayedJob });
     elements.request.hidden = true;
     if (outcome?.ok) {
       setStatus("已完成，结果已返回 Codex。", "success");
     } else {
-      setStatus("操作未完成。请确认标签页和连接状态后重试。", "error");
+      setStatus("操作未完成。请确认站点权限和连接状态后重试。", "error");
     }
   } catch {
     elements.request.hidden = true;
-    setStatus("操作未完成。请确认标签页和连接状态后重试。", "error");
+    setStatus("操作未完成。请确认站点权限和连接状态后重试。", "error");
   }
 });
 
@@ -111,5 +128,11 @@ elements.reject.addEventListener("click", async () => {
     setStatus("无法处理该请求，请在 Codex 中重试。", "error");
   }
 });
+
+elements.openPanel.addEventListener("click", async () => {
+  const params = new URLSearchParams({ sourceTabId: String(selectedTabId), sourceWindowId: String(selectedWindowId) });
+  await chrome.tabs.create({ url: `${chrome.runtime.getURL("popup.html")}?${params}` });
+});
+elements.refresh.addEventListener("click", initialize);
 
 initialize();

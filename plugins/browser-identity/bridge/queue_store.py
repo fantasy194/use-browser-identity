@@ -20,7 +20,7 @@ _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 
 
-def normalize_origin(host: str) -> str:
+def normalize_origin(host: str, *, allow_http: bool = False) -> str:
     """Return the exact browser origin for a hostname or origin string."""
     if not isinstance(host, str) or not host or len(host) > 2048:
         raise ValueError("host must be a hostname or origin")
@@ -71,7 +71,7 @@ def normalize_origin(host: str) -> str:
             raise ValueError("invalid hostname")
     else:
         hostname = address.compressed
-    if parsed.scheme == "http" and not (
+    if parsed.scheme == "http" and not allow_http and not (
         hostname == "localhost" or (address is not None and address.is_loopback)
     ):
         raise ValueError("HTTP is only supported for loopback hosts")
@@ -150,9 +150,9 @@ def _job(row: sqlite3.Row) -> dict:
 
 
 def request(host: str, action: str, path: str | None = None) -> dict:
-    origin = normalize_origin(host)
-    if action not in ("inspect", "open", "check", "count"):
-        raise ValueError("action must be inspect, open, check, or count")
+    if action not in ("cookies", "inspect", "open", "check", "count"):
+        raise ValueError("action must be cookies, inspect, open, check, or count")
+    origin = normalize_origin(host, allow_http=action in ("cookies", "inspect"))
     path = validate_path(path, allow_fragment=action == "open")
     now = time.time()
     job_id = uuid.uuid4().hex
@@ -187,7 +187,7 @@ def result(job_id: str) -> dict:
 
 def peek(origin: str | None = None) -> dict | None:
     if origin is not None:
-        origin = normalize_origin(origin)
+        origin = normalize_origin(origin, allow_http=True)
     connection = _connection()
     try:
         _maintain(connection, time.time())
@@ -226,6 +226,13 @@ def claim(job_id: str) -> dict | None:
         connection.close()
 
 
+def _valid_cookie_counts(total: object, http_only: object) -> bool:
+    return (
+        all(count is None or (type(count) is int and count >= 0) for count in (total, http_only))
+        and (total is None or http_only is None or http_only <= total)
+    )
+
+
 def _validate_result(action: str, value: object) -> dict:
     if not isinstance(value, dict):
         raise ValueError("invalid result")
@@ -240,6 +247,24 @@ def _validate_result(action: str, value: object) -> dict:
     if action == "count" and set(value) == {"status", "count"}:
         status, count = value["status"], value["count"]
         if type(status) is int and 200 <= status <= 299 and type(count) is int and 0 <= count <= 1000000000:
+            return value
+    if action == "cookies" and set(value) == {"cookieCount", "httpOnlyCookieCount"}:
+        if _valid_cookie_counts(value["cookieCount"], value["httpOnlyCookieCount"]):
+            return value
+    if action == "inspect" and set(value) == {
+        "cookieCount", "httpOnlyCookieCount", "localStorageCount", "sessionStorageCount", "storageSource"
+    }:
+        total = value["cookieCount"]
+        http_only = value["httpOnlyCookieCount"]
+        local = value["localStorageCount"]
+        session = value["sessionStorageCount"]
+        source = value["storageSource"]
+        if (
+            _valid_cookie_counts(total, http_only)
+            and all(count is None or (type(count) is int and count >= 0) for count in (local, session))
+            and source in ("existing_tab", "temporary_tab", "unavailable")
+            and (source == "existing_tab" or session is None)
+        ):
             return value
     if action == "inspect" and set(value) == {"cookieVisible", "localStorageCount", "sessionStorageCount"}:
         counts = (value["localStorageCount"], value["sessionStorageCount"])
