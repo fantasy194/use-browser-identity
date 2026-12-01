@@ -45,7 +45,7 @@ def discover(executable, environment):
             send({"method": "initialized"})
             status = request(2, "mcpServerStatus/list", {})
             entry = next(server for server in status["data"] if server.get("pluginId") == PLUGIN)
-            assert set(entry["tools"]) == {"request_browser_action", "browser_action_result"}, entry
+            assert set(entry["tools"]) == {"request_browser_action", "browser_action_result", "browser_request"}, entry
         finally:
             server.stdin.close()
             try:
@@ -73,15 +73,15 @@ def main():
         discover(cli, environment)
     finally:
         # On Windows app-server's helpers may release their handles after it exits.
-        for attempt in range(20):
+        for attempt in range(80):
             try:
                 directory.cleanup()
                 break
             except PermissionError:
-                if attempt == 19:
+                if attempt == 79:
                     raise
                 time.sleep(0.25)
-    print("PASS: installed in an isolated Codex home; app-server discovered both MCP tools")
+    print("PASS: installed in an isolated Codex home; app-server discovered all three MCP tools")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -89,6 +90,32 @@ def isolated_native_host(base: Path):
                     pass
 
 
+@contextmanager
+def temporary_workspace():
+    directory = tempfile.TemporaryDirectory(prefix="browser-identity-e2e-")
+    preserve = False
+    try:
+        yield directory.name
+    except Exception as error:
+        preserve = "SQLITE_CORRUPT_INDEX" in str(error)
+        raise
+    finally:
+        if preserve:
+            # Preserve only a reproducible synthetic database for integrity analysis.
+            directory._finalizer.detach()
+            print(f"Retained failed fixture database for analysis: {directory.name}", flush=True)
+        else:
+            # A disconnected native host can still be finishing its bounded poll.
+            for attempt in range(60):
+                try:
+                    directory.cleanup()
+                    break
+                except PermissionError:
+                    if attempt == 59:
+                        raise
+                    time.sleep(0.25)
+
+
 class FixtureHandler(BaseHTTPRequestHandler):
     requests: list[str] = []
 
@@ -97,7 +124,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
-        self.requests.append(path)
+        self.requests.append(self.path)
         if path in ("/", "/next"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -149,8 +176,10 @@ class MCPClient:
             env=environment,
         )
         self.responses: queue.Queue[str] = queue.Queue()
+        self.stderr_lines: list[str] = []
         self.counter = 0
         threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
         self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
 
     def _read(self) -> None:
@@ -158,17 +187,38 @@ class MCPClient:
         for line in self.process.stdout:
             self.responses.put(line)
 
+    def _read_stderr(self) -> None:
+        assert self.process.stderr is not None
+        for line in self.process.stderr:
+            self.stderr_lines.append(line.rstrip())
+
     def rpc(self, method: str, params: dict) -> dict:
         self.counter += 1
         assert self.process.stdin is not None
         self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.counter, "method": method, "params": params}) + "\n")
         self.process.stdin.flush()
         try:
-            reply = json.loads(self.responses.get(timeout=10))
+            reply = json.loads(self.responses.get(timeout=25))
         except queue.Empty as exc:
             raise AssertionError("MCP server did not respond") from exc
         assert reply.get("id") == self.counter, reply
-        assert "error" not in reply, reply
+        if "error" in reply:
+            diagnostics = None
+            database = None
+            try:
+                database = sqlite3.connect(Path(os.environ["BROWSER_IDENTITY_DATA_DIR"]) / "queue.sqlite3", timeout=5)
+                diagnostics = database.execute("PRAGMA integrity_check").fetchall()
+            except sqlite3.Error as error:
+                diagnostics = f"{type(error).__name__}: {error}"
+            finally:
+                if database:
+                    database.close()
+            raise AssertionError({
+                "request": {"method": method, "params": params},
+                "response": reply,
+                "stderr": self.stderr_lines[-20:],
+                "sqlite_integrity": diagnostics,
+            })
         return reply["result"]
 
     def call(self, name: str, **arguments: object) -> dict:
@@ -284,11 +334,11 @@ def wait_result(client: MCPClient, page, job_id: str, expected_state: str) -> di
     raise AssertionError(f"Job did not reach {expected_state}: {result}")
 
 
-def decide_chrome_permission(page, decision: str) -> None:
+def decide_chrome_permission(page, decision: str, selector: str = "#approve", allow_without_prompt: bool = True) -> None:
     """Answer the native dialog belonging to this disposable Chromium window."""
     assert decision in ("Allow", "Deny")
     page.evaluate("document.title = 'Browser Identity E2E Permission'")
-    page.locator("#approve").click()
+    page.locator(selector).click()
     script = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
@@ -319,6 +369,8 @@ exit 2
         result = subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", encoded], capture_output=True)
         if result.returncode == 0:
             return
+        if decision == "Allow" and allow_without_prompt and page.locator("#request").is_hidden():
+            return  # Chrome can grant an already-consented permission without another dialog.
         page.wait_for_timeout(200)
     raise AssertionError(f"The Chromium permission dialog did not offer {decision}")
 
@@ -371,6 +423,29 @@ def first_permission_checks(playwright, profile: Path, extension: Path, client: 
             approval.close()
             popup.close()
             source.bring_to_front()
+
+        other_host = f"http://localhost:{urlsplit(origin).port}"
+        login = context.new_page()
+        login.goto(other_host + "/")
+        login.close()
+        source.bring_to_front()
+        before = list(FixtureHandler.requests)
+        timed_out = client.call("browser_request", host=other_host, path="/api/check?expired=1", result="status")
+        assert timed_out["state"] in ("unavailable", "expired") and timed_out.get("nextStep"), timed_out
+        assert FixtureHandler.requests == before, "The unapproved host received a direct request"
+
+        panel = context.new_page()
+        panel.goto(f"chrome-extension://{EXTENSION_ID}/popup.html")
+        panel.locator("#site-origin").fill(other_host)
+        decide_chrome_permission(panel, "Allow", "#site-add", allow_without_prompt=False)
+        panel.wait_for_function("() => chrome.permissions.contains({origins: ['http://localhost/*']})", timeout=10000)
+        panel.close()
+        source.bring_to_front()
+        source.wait_for_timeout(9000)
+        assert "/api/check?expired=1" not in FixtureHandler.requests, "An expired request was replayed after site authorization"
+        later = client.call("browser_request", host=other_host, path="/api/check?new=1", result="status")
+        assert later["state"] == "completed" and later["result"] == {"status": 200}, later
+        assert client.call("browser_action_result", id=timed_out["id"])["state"] in ("unavailable", "expired")
     finally:
         context.close()
 
@@ -430,6 +505,55 @@ def parent_domain_scope_checks(playwright, base: Path, extension: Path, client: 
     print("PASS: child-only grant omits the parent-domain cookie; a separate parent grant includes it")
 
 
+def direct_request_checks(context, source, browser, client: MCPClient, origin: str) -> None:
+    """A granted host permits direct GETs without consuming manual jobs."""
+    shared_path = "/api/check?shared=manual"
+    manual = client.call("request_browser_action", host=origin, action="check", path=shared_path)
+    before = list(FixtureHandler.requests)
+    pages_before = [page.url for page in context.pages]
+    for path, mode, expected in (
+        (shared_path, "status", {"status": 200}),
+        ("/api/check?different=query", "status", {"status": 200}),
+        ("/api/array?view=list", "count", {"status": 200, "count": 3}),
+        ("/api/items?another=path", "count", {"status": 200, "count": 2}),
+    ):
+        result = client.call("browser_request", host=origin, path=path, result=mode)
+        assert result["state"] == "completed" and result["result"] == expected, result
+        assert not any(secret in json.dumps(result) for secret in ("fixture-auth", "fixture-body-never-returned"))
+    source.wait_for_timeout(1000)
+    assert FixtureHandler.requests[len(before):] == [
+        shared_path, "/api/check?different=query", "/api/array?view=list", "/api/items?another=path"
+    ], "A manual request was dispatched or a direct request was duplicated"
+    assert client.call("browser_action_result", id=manual["id"])["state"] == "pending"
+    assert [page.url for page in context.pages] == pages_before
+    assert not any(page.url.startswith(origin + "/") for page in context.pages)
+    assert not any(
+        item["type"] == "page" and item["url"].startswith(f"chrome-extension://{EXTENSION_ID}/popup.html")
+        for item in browser.send("Target.getTargets")["targetInfos"]
+    ), "A direct request opened the extension popup"
+    popup = Popup(browser, source)
+    shown = popup.wait_for_request()
+    assert shown["origin"] == origin and shown["path"] == shared_path, shown
+    popup.click("#reject")
+    wait_result(client, source, manual["id"], "rejected")
+    popup.close()
+
+    panel = context.new_page()
+    panel.goto(f"chrome-extension://{EXTENSION_ID}/popup.html")
+    revoke = panel.get_by_role("button", name="撤销 http://127.0.0.1 的站点权限")
+    revoke.wait_for(state="visible", timeout=10000)
+    revoke.click()
+    revoke.wait_for(state="detached", timeout=10000)
+    assert panel.evaluate("() => chrome.permissions.contains({origins: ['http://127.0.0.1/*']})") is False
+    panel.close()
+    source.bring_to_front()
+    before = list(FixtureHandler.requests)
+    denied = client.call("browser_request", host=origin, path="/api/check?revoked=1", result="status")
+    assert denied["state"] in ("unavailable", "expired") and denied.get("nextStep"), denied
+    assert FixtureHandler.requests == before, "A request ran after Chrome host permission was revoked"
+    print("PASS: direct multiple paths/query/result modes, manual queue isolation and host permission revocation")
+
+
 def main() -> None:
     if sys.platform != "win32":
         raise SystemExit("This end-to-end check requires Windows Native Messaging registration.")
@@ -445,7 +569,7 @@ def main() -> None:
     except HTTPError as error:
         assert error.code == 401, error.code
 
-    with tempfile.TemporaryDirectory(prefix="browser-identity-e2e-") as temporary:
+    with temporary_workspace() as temporary:
         base = Path(temporary)
         environment = os.environ.copy()
         environment["BROWSER_IDENTITY_DATA_DIR"] = str(base / "data")
@@ -465,13 +589,18 @@ def main() -> None:
                 )
                 try:
                     page = context.pages[0]
+                    worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker", timeout=10000)
+                    assert worker.url.startswith(f"chrome-extension://{EXTENSION_ID}/"), worker.url
+                    assert not any(item.url.startswith(origin + "/") for item in context.pages)
+                    before_pages = [item.url for item in context.pages]
+                    restarted = client.call("browser_request", host=origin, path="/api/check?first=approval", result="status")
+                    assert restarted["state"] == "completed" and restarted["result"] == {"status": 200}, restarted
+                    assert [item.url for item in context.pages] == before_pages
                     page.goto(origin + "/")
                     page.evaluate("""() => {
                       localStorage.setItem('fixture-local', 'local-secret');
                       sessionStorage.setItem('fixture-session', 'session-secret');
                     }""")
-                    worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker", timeout=10000)
-                    assert worker.url.startswith(f"chrome-extension://{EXTENSION_ID}/"), worker.url
                     browser = context.browser.new_browser_cdp_session()
 
                     def perform(action: str, path: str = "/", expected: dict | None = None, source=None) -> dict:
@@ -520,9 +649,11 @@ def main() -> None:
                     assert FixtureHandler.requests == before_requests, "Cookie-only query made a network request"
                     assert [item.url for item in context.pages] == before_pages, "Cookie-only query opened a tab"
                     perform("inspect", expected={
-                        "cookieCount": 2, "httpOnlyCookieCount": 1, "localStorageCount": 1,
-                        "sessionStorageCount": None, "storageSource": "temporary_tab",
+                        "cookieCount": 2, "httpOnlyCookieCount": 1, "localStorageCount": None,
+                        "sessionStorageCount": None, "storageSource": "unavailable",
                     }, source=source)
+                    assert FixtureHandler.requests == before_requests, "Inspect opened a page or made a network request"
+                    assert [item.url for item in context.pages] == before_pages, "Inspect opened a tab"
                     assert not any(item.url.startswith(origin + "/") for item in context.pages)
 
                     before_pages = [item.url for item in context.pages]
@@ -574,7 +705,8 @@ def main() -> None:
                     popup.click("#reject")
                     wait_result(client, source, second["id"], "rejected")
                     popup.close()
-                    print("PASS: first permission deny/allow, inactive/closed target, HttpOnly and path cookies, temporary storage, API requests without target tabs, options panel, navigation and queue rejection")
+                    print("PASS: first permission deny/allow, inactive/closed target, HttpOnly and path cookies, no-tab inspect, API requests without target tabs, options panel, navigation and queue rejection")
+                    direct_request_checks(context, source, browser, client, origin)
                 finally:
                     context.close()
                 parent_domain_scope_checks(playwright, base, extension, client, fixture.server_port)

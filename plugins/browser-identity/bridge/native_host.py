@@ -10,13 +10,18 @@ import sys
 import queue_store
 
 
-MAX_MESSAGE_BYTES = 65536
+MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 
 
 def handle(message: object) -> dict:
     if not isinstance(message, dict):
         return {"ok": False, "error": "invalid_message"}
     operation = message.get("op")
+    if operation == "watch_sites" and set(message) == {"op", "sites"}:
+        try:
+            return {"ok": True, "job": queue_store.watch_sites(message["sites"])}
+        except ValueError:
+            return {"ok": False, "error": "invalid_message"}
     if operation == "peek" and set(message) in ({"op"}, {"op", "origin"}):
         if "origin" in message and not isinstance(message["origin"], str):
             return {"ok": False, "error": "invalid_message"}
@@ -72,7 +77,8 @@ def main() -> None:
             response = handle(json.loads(payload.decode("utf-8")))
         except (UnicodeError, json.JSONDecodeError):
             response = {"ok": False, "error": "invalid_message"}
-        except Exception:
+        except Exception as exc:
+            queue_store.log_unexpected("native", exc)
             response = {"ok": False, "error": "host_failure"}
         encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         destination.write(struct.pack("<I", len(encoded)))

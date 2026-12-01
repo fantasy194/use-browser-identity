@@ -1,7 +1,7 @@
 {
   "name": "browser-identity",
-  "version": "0.2.0",
-  "description": "按 host 查询 Chrome 保存的会话概况并在扩展后台复用浏览器登录态。",
+  "version": "0.3.2",
+  "description": "按站点查看 Chrome 存储概况，由扩展后台调用已授权的 GET 接口并向 Codex 返回结果。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {

@@ -47,7 +47,7 @@ async function initialize() {
     elements.path.textContent = displayedJob.path;
     elements.pathRow.hidden = displayedJob.path === "/";
     const descriptions = {
-      inspect: "Chrome 将询问此站点的 Cookie 和页面权限。结果只包含数量。若没有已打开的同源页面，会临时加载站点首页并关闭后台标签页。",
+      inspect: "Chrome 将询问此站点的 Cookie 和页面权限。结果只包含数量。若没有已打开的同源页面，存储数量不可用。",
       cookies: "Chrome 将询问此站点的 Cookie 和页面权限。结果只包含授权范围内匹配路径的 Cookie 数量。",
       check: "Chrome 将询问此站点的页面权限。请求返回 HTTP 状态码。",
       count: "Chrome 将询问此站点的页面权限。请求返回接口响应中的数组数量。",

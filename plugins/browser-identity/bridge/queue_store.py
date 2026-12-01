@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -14,10 +15,35 @@ from urllib.parse import urlsplit
 
 
 REQUEST_TTL_SECONDS = 300
+DIRECT_TTL_SECONDS = 12
 EXECUTION_GRACE_SECONDS = 30
 RESULT_RETENTION_SECONDS = 86400
+WATCH_TIMEOUT_SECONDS = 8
+WATCH_POLL_INTERVAL_SECONDS = 0.25
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _ID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def log_unexpected(component: str, error: Exception) -> None:
+    """Log diagnostic types and codes without including request data."""
+    details = [component, type(error).__name__]
+    trace = error.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    if trace is not None:
+        details.append(f"{trace.tb_frame.f_code.co_name}:{trace.tb_lineno}")
+    for field in ("errno", "winerror", "sqlite_errorcode"):
+        value = getattr(error, field, None)
+        if type(value) is int:
+            details.append(f"{field}={value}")
+    sqlite_name = getattr(error, "sqlite_errorname", None)
+    if isinstance(sqlite_name, str) and re.fullmatch(r"SQLITE_[A-Z0-9_]+", sqlite_name):
+        details.append(f"sqlite_errorname={sqlite_name}")
+    try:
+        if sys.stderr is not None:
+            print("browser-identity: " + " ".join(details), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def normalize_origin(host: str, *, allow_http: bool = False) -> str:
@@ -113,24 +139,47 @@ def _connection() -> sqlite3.Connection:
     if os.name != "nt":
         directory.chmod(0o700)
     database = directory / "queue.sqlite3"
-    descriptor = os.open(database, os.O_CREAT | os.O_RDWR, 0o600)
-    os.close(descriptor)
     connection = sqlite3.connect(database, timeout=10, isolation_level=None)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout = 10000")
-    connection.execute(
-        """CREATE TABLE IF NOT EXISTS jobs (
-            id TEXT PRIMARY KEY,
-            origin TEXT NOT NULL,
-            action TEXT NOT NULL,
-            path TEXT NOT NULL,
-            state TEXT NOT NULL,
-            created REAL NOT NULL,
-            expires REAL NOT NULL,
-            result TEXT
-        )"""
-    )
-    return connection
+    try:
+        if os.name != "nt":
+            database.chmod(0o600)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 10000")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                origin TEXT NOT NULL,
+                action TEXT NOT NULL,
+                path TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created REAL NOT NULL,
+                expires REAL NOT NULL,
+                result TEXT,
+                delivery TEXT NOT NULL DEFAULT 'manual',
+                site TEXT
+            )"""
+        )
+        for name, definition in (("delivery", "TEXT NOT NULL DEFAULT 'manual'"), ("site", "TEXT")):
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
+            if name not in columns:
+                try:
+                    connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+                except sqlite3.OperationalError:
+                    if name not in {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}:
+                        raise
+        legacy_indexes = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('jobs_pending_watch', 'jobs_direct_sites')"
+        ).fetchall()
+        for row in legacy_indexes:
+            connection.execute(f"DROP INDEX IF EXISTS {row['name']}")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS jobs_delivery_state_created ON jobs (delivery, state, created, id)"
+        )
+        connection.execute("CREATE INDEX IF NOT EXISTS jobs_state_expires ON jobs (state, expires)")
+        return connection
+    except Exception:
+        connection.close()
+        raise
 
 
 def _maintain(connection: sqlite3.Connection, now: float) -> None:
@@ -149,23 +198,31 @@ def _job(row: sqlite3.Row) -> dict:
     return {key: row[key] for key in ("id", "origin", "action", "path")}
 
 
-def request(host: str, action: str, path: str | None = None) -> dict:
+def request(host: str, action: str, path: str | None = None, *, delivery: str = "manual") -> dict:
     if action not in ("cookies", "inspect", "open", "check", "count"):
         raise ValueError("action must be cookies, inspect, open, check, or count")
+    if delivery not in ("manual", "direct") or (delivery == "direct" and action not in ("check", "count")):
+        raise ValueError("invalid delivery for action")
     origin = normalize_origin(host, allow_http=action in ("cookies", "inspect"))
     path = validate_path(path, allow_fragment=action == "open")
+    parsed = urlsplit(origin)
+    hostname = parsed.hostname
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    site = f"{parsed.scheme}://{hostname}" if delivery == "direct" else None
+    ttl = DIRECT_TTL_SECONDS if delivery == "direct" else REQUEST_TTL_SECONDS
     now = time.time()
     job_id = uuid.uuid4().hex
     connection = _connection()
     try:
         _maintain(connection, now)
         connection.execute(
-            "INSERT INTO jobs (id, origin, action, path, state, created, expires) VALUES (?, ?, ?, ?, 'pending', ?, ?)",
-            (job_id, origin, action, path, now, now + REQUEST_TTL_SECONDS),
+            "INSERT INTO jobs (id, origin, action, path, state, created, expires, delivery, site) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+            (job_id, origin, action, path, now, now + ttl, delivery, site),
         )
     finally:
         connection.close()
-    return {"id": job_id, "origin": origin, "action": action, "path": path, "state": "pending", "expiresInSeconds": REQUEST_TTL_SECONDS}
+    return {"id": job_id, "origin": origin, "action": action, "path": path, "state": "pending", "expiresInSeconds": ttl}
 
 
 def result(job_id: str) -> dict:
@@ -179,10 +236,34 @@ def result(job_id: str) -> dict:
         connection.close()
     if row is None:
         return {"id": job_id, "state": "not_found"}
+    return _result_row(row)
+
+
+def _result_row(row: sqlite3.Row) -> dict:
     response = {**_job(row), "state": row["state"]}
     if row["result"] is not None:
         response["result"] = json.loads(row["result"])
     return response
+
+
+def cancel_unclaimed_direct(job_id: str) -> dict:
+    if not _valid_id(job_id):
+        raise ValueError("invalid request id")
+    connection = _connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "UPDATE jobs SET state = 'unavailable' WHERE id = ? AND state = 'pending' AND delivery = 'direct'",
+            (job_id,),
+        )
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        connection.execute("COMMIT")
+        return _result_row(row) if row else {"id": job_id, "state": "not_found"}
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
 
 
 def peek(origin: str | None = None) -> dict | None:
@@ -192,15 +273,57 @@ def peek(origin: str | None = None) -> dict | None:
     try:
         _maintain(connection, time.time())
         if origin is None:
-            row = connection.execute("SELECT * FROM jobs WHERE state = 'pending' ORDER BY created, id LIMIT 1").fetchone()
+            row = connection.execute("SELECT * FROM jobs WHERE state = 'pending' AND delivery = 'manual' ORDER BY created, id LIMIT 1").fetchone()
         else:
             row = connection.execute(
-                "SELECT * FROM jobs WHERE state = 'pending' AND origin = ? ORDER BY created, id LIMIT 1",
+                "SELECT * FROM jobs WHERE state = 'pending' AND delivery = 'manual' AND origin = ? ORDER BY created, id LIMIT 1",
                 (origin,),
             ).fetchone()
         return _job(row) if row else None
     finally:
         connection.close()
+
+
+def _watch_sites(sites: object) -> set[str]:
+    if not isinstance(sites, list):
+        raise ValueError("invalid watch sites")
+    validated = set()
+    for site in sites:
+        if not isinstance(site, dict) or set(site) != {"scheme", "hostname"}:
+            raise ValueError("invalid watch site")
+        scheme, hostname = site["scheme"], site["hostname"]
+        if scheme not in ("http", "https") or not isinstance(hostname, str):
+            raise ValueError("invalid watch site")
+        origin = f"{scheme}://{hostname}"
+        if normalize_origin(origin, allow_http=True) != origin or urlsplit(origin).port is not None:
+            raise ValueError("invalid watch site")
+        validated.add(origin)
+    return validated
+
+
+def watch_sites(sites: object, timeout: float = WATCH_TIMEOUT_SECONDS) -> dict | None:
+    """Wait for the oldest direct request on an authorized site."""
+    validated = _watch_sites(sites)
+    deadline = time.monotonic() + timeout
+    connection = _connection() if validated else None
+    try:
+        if validated:
+            sql = """SELECT id, origin, action, path, site FROM jobs INDEXED BY jobs_delivery_state_created
+                WHERE state = 'pending' AND delivery = 'direct' AND action IN ('check', 'count')
+                  AND expires > ? ORDER BY created, id"""
+        while True:
+            if connection is not None:
+                rows = connection.execute(sql, (time.time(),)).fetchall()
+                for row in rows:
+                    if row["site"] in validated:
+                        return _job(row)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(WATCH_POLL_INTERVAL_SECONDS, remaining))
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def claim(job_id: str) -> dict | None:

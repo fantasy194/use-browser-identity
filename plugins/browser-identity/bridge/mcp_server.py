@@ -11,14 +11,35 @@ import queue_store
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+BROWSER_REQUEST_WAIT_SECONDS = 12
 TOOLS = [
+    {
+        "name": "browser_request",
+        "description": (
+            "Request a same-origin browser GET and wait up to 12 seconds. "
+            "Chrome executes requests for sites granted by the user through Chrome's site permissions. "
+            "status returns the HTTP status; count returns the length of a JSON array or items array. "
+            "If Chrome does not receive the request within 12 seconds it expires without execution. "
+            "If claimed, use browser_action_result with its id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string", "description": "Hostname or HTTPS origin. HTTP is supported for loopback."},
+                "path": {"type": "string", "description": "Same-origin absolute path, optionally with a query string."},
+                "result": {"type": "string", "enum": ["status", "count"], "default": "status"},
+            },
+            "required": ["host", "path"],
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "request_browser_action",
         "description": (
             "Request a Chrome action using an existing browser session. "
             "cookies reports counts of stored cookies matching the selected URL without loading a page. Counts are permission-scoped; parent-domain cookies can be hidden with a child-host grant. "
             "inspect reports total and HttpOnly cookie counts, localStorage and sessionStorage counts, "
-            "and whether storage was read from an existing tab, a temporary tab, or was unavailable. "
+            "and whether storage was read from an existing same-origin tab or was unavailable. It never opens a target tab. "
             "For cookies and inspect, path selects the URL used to match cookies and defaults to /. "
             "Counts can be null when unavailable, and sessionStorage is available only from an existing tab. "
             "Cookie names, values, headers, and storage contents are not returned. "
@@ -59,12 +80,39 @@ TOOLS = [
 ]
 
 
+def _wait_for_result(job_id: str, wait_seconds: float) -> dict:
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        result = queue_store.result(job_id)
+        remaining = deadline - time.monotonic()
+        if result["state"] not in ("pending", "claimed") or remaining <= 0:
+            return result
+        time.sleep(min(0.5, remaining))
+
+
 def _call_tool(params: object) -> dict:
     if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
         raise ValueError("invalid tool call")
     name = params.get("name")
     arguments = params.get("arguments", {})
-    if name == "request_browser_action":
+    if name == "browser_request":
+        if not {"host", "path"}.issubset(arguments) or not set(arguments).issubset({"host", "path", "result"}):
+            raise ValueError("browser_request requires host and path, and accepts result")
+        if not isinstance(arguments["path"], str):
+            raise ValueError("path must be a same-origin absolute path")
+        mode = arguments.get("result", "status")
+        if mode not in ("status", "count"):
+            raise ValueError("result must be status or count")
+        action = "check" if mode == "status" else "count"
+        job = queue_store.request(arguments["host"], action, arguments["path"], delivery="direct")
+        result = _wait_for_result(job["id"], BROWSER_REQUEST_WAIT_SECONDS)
+        if result["state"] == "pending":
+            result = queue_store.cancel_unclaimed_direct(job["id"])
+        if result["state"] in ("expired", "unavailable"):
+            result["nextStep"] = "未执行，请检查 Chrome 连接及目标站点权限后再请求。"
+        elif result["state"] == "claimed":
+            result["nextStep"] = "This request is running; call browser_action_result with its id."
+    elif name == "request_browser_action":
         if not {"host", "action"}.issubset(arguments) or not set(arguments).issubset({"host", "action", "path"}):
             raise ValueError("request_browser_action requires host and action, and accepts path")
         result = queue_store.request(arguments["host"], arguments["action"], arguments.get("path"))
@@ -74,13 +122,7 @@ def _call_tool(params: object) -> dict:
         wait = arguments.get("wait_seconds", 0)
         if type(wait) is not int or not 0 <= wait <= 20:
             raise ValueError("wait_seconds must be an integer from 0 to 20")
-        deadline = time.monotonic() + wait
-        while True:
-            result = queue_store.result(arguments["id"])
-            remaining = deadline - time.monotonic()
-            if result["state"] not in ("pending", "claimed") or remaining <= 0:
-                break
-            time.sleep(min(0.5, remaining))
+        result = _wait_for_result(arguments["id"], wait)
     else:
         raise ValueError("unknown tool")
     return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
@@ -102,7 +144,7 @@ def dispatch(message: object) -> dict | None:
             result = {
                 "protocolVersion": version if version in SUPPORTED_VERSIONS else PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "browser-identity", "version": "0.2.0"},
+                "serverInfo": {"name": "browser-identity", "version": "0.3.2"},
             }
         elif method == "ping":
             result = {}
@@ -118,7 +160,8 @@ def dispatch(message: object) -> dict | None:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
     except ValueError as exc:
         return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": str(exc)}}
-    except Exception:
+    except Exception as exc:
+        queue_store.log_unexpected("mcp", exc)
         return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
 
 

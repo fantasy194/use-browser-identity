@@ -5,8 +5,10 @@ description: 用户要求“使用浏览器身份”、按 host 查看 Chrome �
 
 从用户给的 host 或 URL 确定来源，保留显式端口。默认使用 HTTPS。对 URL 的路径与查询串保留原意。来源或需要执行的操作有歧义时，先让用户选定。请求路径会出现在浏览器确认面板中，只提交普通业务路径，不在路径中传递登录票据。
 
-调用本插件的 `request_browser_action`。只问某个 host 或路径是否有已保存的 Cookie、数量或是否包含 HttpOnly 时，优先用 `cookies`，可在目标站点关闭或离线时完成，且不会访问它。需要同时查看 Web Storage 时用 `inspect`。用户要在 Chrome 打开网页选 `open`。要获取同源 GET 的 HTTP 状态选 `check`。要统计 JSON 数组或对象中 `items` 数组的长度选 `count`。cookies 和 inspect 默认统计适用于根 URL 的未分区 Cookie；用户关注某个接口或页面的 Cookie 时，传入对应站内 path。用户需要阅读完整内容或操作依赖网页自身认证逻辑的功能时，使用 `open`。主动写入、提交表单与导出凭据均超出工具契约。
+用户需要发请求时，直接调用 `browser_request`，无需先调用存储概况，也无需让用户打开目标标签页或扩展面板。传入 host、站内 path 和 result（`status` 返回 GET 状态码，`count` 返回 JSON 数组或 `items` 数组的长度）。Chrome 已获得该站点权限时，所有匹配的直接请求均由扩展后台领取。报告工具返回的结果。
 
-记录返回的 id，一次意图只创建一个请求。告知用户可以在独立的扩展选项页或工具栏弹窗确认该 host 的动作，首次访问按 Chrome 提示授权。目标网站可以保持关闭。cookies、check、count 从扩展后台执行；需要页面存储时才选 inspect。随后使用 `browser_action_result`、同一个 id 和 `wait_seconds: 20` 等待并回报结果。pending 或 claimed 时可以继续分段等待，直到用户处理、请求过期或用户取消等待。无需用户在聊天里再确认一次，也不要为轮询创建新的请求。
+若请求已被领取但尚未完成，使用返回的 id 调用 `browser_action_result` 等待。若等待窗口内未被领取，说明该次请求没有执行，提示用户检查普通 Chrome 是否运行，以及扩展对该站点的访问权限。新站点只需在扩展选项页添加一次并按 Chrome 提示授权。不要把直接调用转成逐次弹窗或重复创建同一请求。
 
-根据工具返回状态作答。pending 或 claimed 表示尚未取得结果。rejected 表示用户已拒绝，结束操作。expired 或 not_found 表示没有可用结果。completed 时先检查 result.error。导航成功回执表示已发起访问。GET 的 200 也可能是登录页面，只有站点的实际行为可以证明身份有效。报告当前授权下 Chrome 对目标 URL 可见的 Cookie 和 HttpOnly 数量。只有子域授权时，Chrome 可能不计父域 Cookie；请勿将零条描述为没有登录凭证。报告 Web Storage 时，结合 storageSource 说明读取来源。临时标签页可读 localStorage，原标签页已关闭时 sessionStorageCount 为 null。不要把 null 当作 0，也不要根据数量推断登录成功。如果只看到旧字段 cookieVisible，说明回执来自旧版扩展，只能报告页面脚本可见性。
+需要查看已保存的 Cookie 数量时，用 `request_browser_action` 的 `cookies` 动作。需要同时检查 Web Storage 时用 `inspect`。访问页面或阅读完整内容时用 `open`。Cookie 默认匹配根 URL；用户关注具体路径时传入该 path。这几种动作在扩展面板中按次确认，再按 id 查询结果。当前接口工具支持 GET 状态码和列表数量。对于必须由页面自行构造认证头或需要其他接口操作的任务，说明工具能力并视用户意图打开相应页面。
+
+根据工具返回状态作答。pending 或 claimed 表示尚未取得结果。rejected 表示用户已拒绝，结束操作。expired 或 not_found 表示没有可用结果。completed 时先检查 result.error。导航成功回执表示已发起访问。GET 的 200 也可能是登录页面，只有站点的实际行为可以证明身份有效。报告当前授权下 Chrome 对目标 URL 可见的 Cookie 和 HttpOnly 数量。只有子域授权时，Chrome 可能不计父域 Cookie；请勿将零条描述为没有登录凭证。报告 Web Storage 时，结合 storageSource 说明读取来源。只有已有同源页面时才能读取页面的 localStorage 和 sessionStorage 数量；站点关闭时，返回不可用并说明原因。不要自动打开标签页补查。不要把 null 当作 0，也不要根据数量推断登录成功。如果只看到旧字段 cookieVisible，说明回执来自旧版扩展，只能报告页面脚本可见性。

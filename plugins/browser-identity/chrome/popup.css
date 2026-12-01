@@ -15,7 +15,7 @@ header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
 header img { flex: none; }
 h1 { font-size: 16px; line-height: 1.3; margin: 0 0 4px; }
 header p { color: #69758b; font-size: 12px; margin: 0; }
-.tools { display: flex; gap: 12px; margin: -4px 0 14px; }
+.tools { display: flex; flex-wrap: wrap; gap: 12px; margin: -4px 0 14px; }
 .tools button { flex: initial; min-height: auto; padding: 0; background: transparent; color: #1e5acb; font-size: 12px; }
 .card { padding: 16px; border: 1px solid #e0e6f0; border-radius: 12px; background: white; }
 .status { margin: 0; color: #59677e; font-size: 13px; line-height: 1.55; }
@@ -25,8 +25,19 @@ header p { color: #69758b; font-size: 12px; margin: 0; }
 .row span { color: #718096; }
 .row strong { font-weight: 600; overflow-wrap: anywhere; }
 .detail { margin: 14px 0 0; color: #69758b; font-size: 12px; line-height: 1.6; }
+.sites { margin-top: 12px; }
+.sites h2 { margin: 0; font-size: 14px; }
+.sites p { margin: 8px 0; color: #69758b; font-size: 12px; line-height: 1.5; }
+.sites label { display: block; margin: 12px 0 6px; font-size: 12px; font-weight: 600; }
+.site-input { display: flex; gap: 8px; }
+.site-input input { min-width: 0; flex: 1; padding: 8px; border: 1px solid #cdd7e5; border-radius: 7px; font: inherit; font-size: 12px; }
+.site-input button { flex: none; }
+.site-list { display: grid; gap: 8px; list-style: none; margin: 10px 0 0; padding: 0; }
+.site-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; overflow-wrap: anywhere; }
+.site-list button { flex: none; min-height: 28px; padding: 4px 8px; background: #edf1f8; color: #35445d; font-size: 12px; }
 .buttons { display: flex; gap: 8px; margin-top: 16px; }
 button { flex: 1; min-height: 36px; padding: 7px 10px; border: 0; border-radius: 7px; background: #1e5acb; color: white; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
 button.secondary { background: #edf1f8; color: #35445d; }
 button:focus-visible { outline: 3px solid #84adff; outline-offset: 2px; }
+input:focus-visible { outline: 3px solid #84adff; outline-offset: 2px; }
 button:disabled { opacity: .55; cursor: default; }

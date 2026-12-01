@@ -2,9 +2,9 @@
   "manifest_version": 3,
   "name": "使用浏览器身份",
   "description": "使用浏览器会话处理 Codex 请求。",
-  "version": "0.2.0",
+  "version": "0.3.2",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2qmE+amKGVSa7VKpXyCdjs6E3K60aevlKGDBAc8/gB1pumSm4TgqXSXFqiygMVQdHdjhrvumOVpdrj/3N+uA2CoLF+trs5zD+VG6KW2AUHaiw/OX7XZJ4bsOKB+hJ4VvLBiDrEGjIkj9HMApWnmzJs8CAo6EQlEez0fdarKWJplCjlU+aJTwEL8d+DNvl7i7xx4Ga2NawcIi4UqAJ5X3B5hIBTdLpTVDVoL+NoomOD5i4ZILLTo0spgGoJttrUKNH8jxveFgPgRDlm2MyjvsPCTT7hqWQfQ4dpFieYUHjDKyj0mC7kMEGlBSuK9NdeGAlYWfUQVWOE+QMdhUD4tB8wIDAQAB",
-  "permissions": ["scripting", "nativeMessaging"],
+  "permissions": ["scripting", "nativeMessaging", "alarms"],
   "optional_permissions": ["cookies"],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
   "background": {

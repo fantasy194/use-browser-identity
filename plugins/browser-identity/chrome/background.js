@@ -2,6 +2,12 @@
 
 importScripts("common.js");
 const nativeHost = "com.codex.browser_identity";
+const reconnectAlarm = "silent-get-reconnect";
+let watcherPort = null;
+let watcherRevision = 0;
+let retrySeconds = 1;
+let retryTimer;
+const activeAutomatic = new Map();
 
 // The selected document checks its origin again before it navigates.
 function navigateInPage(origin, path) {
@@ -12,8 +18,7 @@ function navigateInPage(origin, path) {
   return { opened: true };
 }
 
-async function requestInWorker(job) {
-  const controller = new AbortController();
+async function requestInWorker(job, controller = new AbortController()) {
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
     const url = new URL(job.path, job.origin);
@@ -64,54 +69,208 @@ async function send(message) {
   return response;
 }
 
-function storageInPage(origin, includeSession) {
+async function grantedSites() {
+  const permissions = await chrome.permissions.getAll();
+  return BrowserIdentity.grantedSites(permissions.origins);
+}
+
+function sameSite(left, right) {
+  return left.scheme === right.scheme && left.hostname === right.hostname;
+}
+
+function siteForJob(job) {
+  const url = new URL(job.origin);
+  return { scheme: url.protocol.slice(0, -1), hostname: url.hostname };
+}
+
+async function siteIsGranted(site, snapshots) {
+  if (!snapshots.some(candidate => sameSite(candidate, site))) return false;
+  const current = await grantedSites();
+  return current.some(candidate => sameSite(candidate, site));
+}
+
+async function runAutomatic(value, snapshots) {
+  let job;
+  let controller;
+  let claimed = false;
+  let result = { error: "failed" };
+  try {
+    job = BrowserIdentity.validateJob(value);
+    if (!["check", "count"].includes(job.action)) return;
+    const site = siteForJob(job);
+    if (!(await siteIsGranted(site, snapshots))) return;
+    const response = await send({ op: "claim", id: job.id });
+    claimed = true;
+    const claimedJob = BrowserIdentity.validateJob(response.job);
+    if (JSON.stringify(claimedJob) !== JSON.stringify(job)) throw new Error("Invalid claim");
+    controller = new AbortController();
+    activeAutomatic.set(job.id, { site, controller });
+    if (!(await siteIsGranted(site, snapshots)) || controller.signal.aborted) throw new Error("Site permission removed");
+    result = await requestInWorker(job, controller);
+  } catch {
+    result = { error: "failed" };
+  } finally {
+    if (controller && activeAutomatic.get(job.id)?.controller === controller) activeAutomatic.delete(job.id);
+    if (claimed) {
+      try { await send({ op: "finish", id: job.id, result }); } catch { /* The request may have expired. */ }
+    }
+  }
+}
+
+function removedOriginMatches(site, patterns) {
+  return patterns.some(pattern => {
+    if (pattern === "<all_urls>") return true;
+    const match = /^(\*|https?|file):\/\/([^/]+)\//.exec(pattern);
+    if (!match) return true;
+    if (match[1] !== "*" && match[1] !== site.scheme) return false;
+    const hostname = match[2].replace(/:(?:\d+|\*)$/, "");
+    if (hostname === "*") return true;
+    if (hostname.startsWith("*.")) {
+      const suffix = hostname.slice(2);
+      return site.hostname === suffix || site.hostname.endsWith(`.${suffix}`);
+    }
+    return hostname === site.hostname;
+  });
+}
+
+async function scheduleReconnect() {
+  const revision = watcherRevision;
+  if (watcherPort || !(await grantedSites()).length || revision !== watcherRevision) return;
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = undefined;
+    reconcileWatcher().catch(() => {});
+  }, retrySeconds * 1000);
+  retrySeconds = Math.min(retrySeconds * 2, 8);
+  await chrome.alarms.create(reconnectAlarm, { delayInMinutes: 0.5 });
+  if (watcherPort || !(await grantedSites()).length) await chrome.alarms.clear(reconnectAlarm);
+}
+
+function stopWatcher() {
+  watcherRevision++;
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  const previous = watcherPort;
+  watcherPort = null;
+  if (previous) {
+    try { previous.disconnect(); } catch { /* The native host may already be gone. */ }
+  }
+}
+
+function failWatcher(port) {
+  if (watcherPort !== port) return;
+  watcherPort = null;
+  try { port.disconnect(); } catch { /* The native host may already be gone. */ }
+  scheduleReconnect().catch(() => {});
+}
+
+async function reconcileWatcher() {
+  const revision = ++watcherRevision;
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  const previous = watcherPort;
+  watcherPort = null;
+  if (previous) {
+    try { previous.disconnect(); } catch { /* The native host may already be gone. */ }
+  }
+  await chrome.alarms.clear(reconnectAlarm);
+  const sites = await grantedSites();
+  if (revision !== watcherRevision || !sites.length || chrome.extension.inIncognitoContext) return;
+  let port;
+  try {
+    port = chrome.runtime.connectNative(nativeHost);
+  } catch {
+    await scheduleReconnect();
+    return;
+  }
+  if (revision !== watcherRevision) {
+    port.disconnect();
+    return;
+  }
+  watcherPort = port;
+  let snapshots = [];
+
+  async function watchNext() {
+    if (watcherPort !== port) return;
+    const current = await grantedSites();
+    if (watcherPort !== port) return;
+    if (!current.length) {
+      watcherPort = null;
+      port.disconnect();
+      return;
+    }
+    snapshots = current;
+    port.postMessage({ op: "watch_sites", sites: current });
+  }
+
+  port.onMessage.addListener(message => {
+    if (watcherPort !== port) return;
+    if (!message?.ok) {
+      failWatcher(port);
+      return;
+    }
+    retrySeconds = 1;
+    const receivedSites = snapshots;
+    (async () => {
+      if (message.job) await runAutomatic(message.job, receivedSites);
+      await watchNext();
+    })().catch(() => failWatcher(port));
+  });
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    if (watcherPort !== port) return;
+    watcherPort = null;
+    scheduleReconnect().catch(() => {});
+  });
+  try {
+    await watchNext();
+  } catch {
+    failWatcher(port);
+  }
+}
+
+chrome.permissions.onAdded.addListener(added => {
+  if (!added.origins?.length) return;
+  stopWatcher();
+  reconcileWatcher().catch(() => {});
+});
+chrome.permissions.onRemoved.addListener(removed => {
+  if (!removed.origins?.length) return;
+  for (const { site, controller } of activeAutomatic.values()) {
+    if (removedOriginMatches(site, removed.origins)) controller.abort();
+  }
+  stopWatcher();
+  reconcileWatcher().catch(() => {});
+});
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === reconnectAlarm) reconcileWatcher().catch(() => {});
+});
+chrome.runtime.onStartup.addListener(() => reconcileWatcher().catch(() => {}));
+chrome.runtime.onInstalled.addListener(() => reconcileWatcher().catch(() => {}));
+reconcileWatcher().catch(() => {});
+
+function storageInPage(origin) {
   if (location.origin !== origin) return null;
   let localStorageCount = null;
   let sessionStorageCount = null;
   try { localStorageCount = localStorage.length; } catch { /* Storage access can be denied. */ }
-  if (includeSession) {
-    try { sessionStorageCount = sessionStorage.length; } catch { /* Storage access can be denied. */ }
-  }
+  try { sessionStorageCount = sessionStorage.length; } catch { /* Storage access can be denied. */ }
   return { localStorageCount, sessionStorageCount };
 }
 
-async function readTabStorage(tab, origin, includeSession) {
+async function readTabStorage(tab, origin) {
   try {
     const current = await chrome.tabs.get(tab.id);
     if (current.incognito || BrowserIdentity.originForTab(current.url, true) !== origin) return null;
     const injected = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: storageInPage,
-      args: [origin, includeSession]
+      args: [origin]
     });
     return injected[0]?.result || null;
   } catch {
     return null;
   }
-}
-
-function waitForPage(tabId, origin) {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = value => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      resolve(value);
-    };
-    const inspect = tab => {
-      if (tab?.status === "complete") {
-        finish(!tab.incognito && BrowserIdentity.originForTab(tab.url, true) === origin);
-      }
-    };
-    const onUpdated = (updatedId, _change, tab) => {
-      if (updatedId === tabId) inspect(tab);
-    };
-    const timeout = setTimeout(() => finish(false), 10000);
-    chrome.tabs.onUpdated.addListener(onUpdated);
-    chrome.tabs.get(tabId).then(inspect, () => finish(false));
-  });
 }
 
 async function cookieCounts(job) {
@@ -127,7 +286,6 @@ async function cookieCounts(job) {
 }
 
 async function inspectBrowser(job, windowId) {
-  // Snapshot stored cookies before creating any temporary page or network request.
   const cookies = await cookieCounts(job);
   if (job.action === "cookies") return cookies;
 
@@ -150,27 +308,10 @@ async function inspectBrowser(job, windowId) {
     return bPreferred - aPreferred || (b.lastAccessed || 0) - (a.lastAccessed || 0);
   });
   if (candidates.length) {
-    const storage = await readTabStorage(candidates[0], job.origin, true);
+    const storage = await readTabStorage(candidates[0], job.origin);
     return storage ? { ...cookies, ...storage, storageSource: "existing_tab" } : unavailable;
   }
-
-  let temporary;
-  try {
-    temporary = await chrome.tabs.create({ url: `${job.origin}/`, windowId, active: false });
-    if (temporary.incognito || !(await waitForPage(temporary.id, job.origin))) return unavailable;
-    const storage = await readTabStorage(temporary, job.origin, false);
-    return storage ? { ...cookies, ...storage, storageSource: "temporary_tab" } : unavailable;
-  } catch {
-    return unavailable;
-  } finally {
-    if (temporary?.id) {
-      try {
-        const current = await chrome.tabs.get(temporary.id);
-        // Do not close a temporary tab that the user has activated.
-        if (!current.active) await chrome.tabs.remove(temporary.id);
-      } catch { /* It may already have been closed. */ }
-    }
-  }
+  return unavailable;
 }
 
 async function openTarget(job, tabId, windowId) {
@@ -244,7 +385,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const senderUrl = new URL(sender.url || "about:blank");
   const allowedPage = senderUrl.protocol === "chrome-extension:" && senderUrl.host === chrome.runtime.id &&
     ["/popup.html", "/approval.html"].includes(senderUrl.pathname);
-  if (sender.id !== chrome.runtime.id || !allowedPage || message?.type !== "execute") return false;
+  if (sender.id !== chrome.runtime.id || !allowedPage) return false;
+  if (message?.type !== "execute") return false;
   executeAndFinish(message.tabId, message.windowId, message.job, sender).then(ok => sendResponse({ ok }));
   return true;
 });

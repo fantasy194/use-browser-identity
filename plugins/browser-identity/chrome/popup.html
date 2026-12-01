@@ -36,6 +36,19 @@
         </div>
       </div>
     </section>
+    <section class="card sites" aria-labelledby="sites-title">
+      <h2 id="sites-title">站点访问</h2>
+      <p>允许的 HTTPS 站点及本机 HTTP 站点可用于 Codex 的 GET 请求。Chrome 按主机授权，覆盖该主机的端口。</p>
+      <form id="site-form">
+        <label for="site-origin">站点来源</label>
+        <div class="site-input">
+          <input id="site-origin" type="text" placeholder="https://example.com" autocomplete="off" required>
+          <button id="site-add" type="submit">添加站点</button>
+        </div>
+      </form>
+      <p id="site-status" class="status" aria-live="polite"></p>
+      <ul id="site-list" class="site-list"></ul>
+    </section>
   </main>
 </body>
 </html>

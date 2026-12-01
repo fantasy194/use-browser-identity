@@ -12,7 +12,11 @@ const elements = {
   approve: document.getElementById("approve"),
   reject: document.getElementById("reject"),
   openPanel: document.getElementById("open-panel"),
-  refresh: document.getElementById("refresh")
+  refresh: document.getElementById("refresh"),
+  siteForm: document.getElementById("site-form"),
+  siteOrigin: document.getElementById("site-origin"),
+  siteStatus: document.getElementById("site-status"),
+  siteList: document.getElementById("site-list")
 };
 
 let selectedTabId;
@@ -38,7 +42,7 @@ async function send(message) {
 
 function describe(job) {
   const descriptions = {
-    inspect: ["检查会话概况", "返回授权范围内的 Cookie 和存储条目数量。若没有已打开的同源页面，会临时加载站点首页并关闭后台标签页。"],
+    inspect: ["检查会话概况", "返回授权范围内的 Cookie 数量和已打开同源页面的存储条目数量。若没有同源页面，存储数量不可用。"],
     cookies: ["检查 Cookie", "返回授权范围内匹配路径的 Cookie 数量。"],
     check: ["检查接口", "发送 GET 请求，携带浏览器会话并返回状态码。"],
     count: ["统计接口结果", "发送 GET 请求，返回 JSON 数组或 items 数组的条目数量。"],
@@ -135,4 +139,67 @@ elements.openPanel.addEventListener("click", async () => {
 });
 elements.refresh.addEventListener("click", initialize);
 
+async function renderSites() {
+  try {
+    const permissions = await chrome.permissions.getAll();
+    const sites = BrowserIdentity.grantedSites(permissions.origins);
+    elements.siteList.replaceChildren();
+    if (!sites.length) {
+      elements.siteStatus.textContent = "还没有授权站点。";
+      return;
+    }
+    elements.siteStatus.textContent = `已授权 ${sites.length} 个站点。`;
+    for (const site of sites) {
+      const item = document.createElement("li");
+      const label = document.createElement("span");
+      const origin = `${site.scheme}://${site.hostname}`;
+      label.textContent = origin;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "撤销";
+      remove.setAttribute("aria-label", `撤销 ${origin} 的站点权限`);
+      remove.addEventListener("click", async () => {
+        try {
+          const success = await chrome.permissions.remove({ origins: [`${origin}/*`] });
+          if (!success) throw new Error("Permission could not be removed");
+          await renderSites();
+        } catch {
+          elements.siteStatus.textContent = "无法撤销站点权限，请重试。";
+        }
+      });
+      item.append(label, remove);
+      elements.siteList.append(item);
+    }
+  } catch {
+    elements.siteStatus.textContent = "无法读取站点权限。";
+  }
+}
+
+elements.siteForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  let site;
+  try {
+    site = BrowserIdentity.siteFromInput(elements.siteOrigin.value.trim());
+  } catch {
+    elements.siteStatus.textContent = "请输入完整的 HTTP 或 HTTPS 站点来源。";
+    return;
+  }
+  try {
+    // The permission prompt is opened directly from the submit gesture.
+    const granted = await chrome.permissions.request({ origins: [`${site.scheme}://${site.hostname}/*`] });
+    if (!granted) {
+      elements.siteStatus.textContent = "未获得站点权限。";
+      return;
+    }
+    elements.siteOrigin.value = "";
+    await renderSites();
+  } catch {
+    elements.siteStatus.textContent = "无法添加站点，请检查来源后重试。";
+  }
+});
+
+chrome.permissions.onAdded.addListener(renderSites);
+chrome.permissions.onRemoved.addListener(renderSites);
+
 initialize();
+renderSites();
