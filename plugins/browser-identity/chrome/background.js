@@ -2,12 +2,11 @@
 
 importScripts("common.js");
 const nativeHost = "com.codex.browser_identity";
-const reconnectAlarm = "silent-get-reconnect";
+const reconnectAlarm = "browser-identity-reconnect";
 let watcherPort = null;
 let watcherRevision = 0;
 let retrySeconds = 1;
 let retryTimer;
-const activeAutomatic = new Map();
 
 // The selected document checks its origin again before it navigates.
 function navigateInPage(origin, path) {
@@ -20,22 +19,35 @@ function navigateInPage(origin, path) {
 
 async function requestInWorker(job, controller = new AbortController()) {
   const timeout = setTimeout(() => controller.abort(), 10000);
+  let started = false;
+  let responseStatus;
   try {
     const url = new URL(job.path, job.origin);
     if (url.origin !== job.origin) return { error: "failed" };
-    const response = await fetch(url.href, {
-      method: "GET",
+    const options = {
+      method: job.action === "rest" ? job.method : "GET",
       mode: "cors",
       credentials: "include",
       redirect: "error",
       cache: "no-store",
       signal: controller.signal
-    });
-    if (job.action === "check") {
+    };
+    if (job.action === "rest" && Object.prototype.hasOwnProperty.call(job, "body")) {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = job.body;
+    }
+    started = true;
+    const response = await fetch(url.href, options);
+    responseStatus = response.status;
+    if (job.action === "check" || (job.action === "rest" && job.resultMode === "status")) {
       if (response.body) response.body.cancel().catch(() => {});
       return { status: response.status };
     }
-    if (!response.ok || !response.body) return { error: "failed" };
+    if (!response.ok || !response.body) {
+      return job.action === "rest"
+        ? { status: responseStatus, error: "count_unavailable" }
+        : { error: "failed" };
+    }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -47,17 +59,28 @@ async function requestInWorker(job, controller = new AbortController()) {
       length += value.byteLength;
       if (length > 1024 * 1024) {
         controller.abort();
-        return { error: "failed" };
+        return job.action === "rest"
+          ? { status: responseStatus, error: "count_unavailable" }
+          : { error: "failed" };
       }
       json += decoder.decode(value, { stream: true });
     }
     json += decoder.decode();
     const data = JSON.parse(json);
     const items = Array.isArray(data) ? data : data?.items;
-    if (!Array.isArray(items)) return { error: "failed" };
+    if (!Array.isArray(items)) {
+      return job.action === "rest"
+        ? { status: responseStatus, error: "count_unavailable" }
+        : { error: "failed" };
+    }
     return { status: response.status, count: items.length };
   } catch {
-    return { error: "failed" };
+    if (job.action === "rest" && responseStatus !== undefined) {
+      return job.resultMode === "count"
+        ? { status: responseStatus, error: "count_unavailable" }
+        : { status: responseStatus };
+    }
+    return { error: job.action === "rest" && started ? "outcome_unknown" : "failed" };
   } finally {
     clearTimeout(timeout);
   }
@@ -70,67 +93,37 @@ async function send(message) {
 }
 
 async function grantedSites() {
-  const permissions = await chrome.permissions.getAll();
-  return BrowserIdentity.grantedSites(permissions.origins);
+  // The native watch protocol requires a nonempty site list. Matching is automatic.
+  return [{ scheme: "https", hostname: "localhost" }];
 }
 
-function sameSite(left, right) {
-  return left.scheme === right.scheme && left.hostname === right.hostname;
-}
-
-function siteForJob(job) {
-  const url = new URL(job.origin);
-  return { scheme: url.protocol.slice(0, -1), hostname: url.hostname };
-}
-
-async function siteIsGranted(site, snapshots) {
-  if (!snapshots.some(candidate => sameSite(candidate, site))) return false;
-  const current = await grantedSites();
-  return current.some(candidate => sameSite(candidate, site));
-}
-
-async function runAutomatic(value, snapshots) {
-  let job;
-  let controller;
-  let claimed = false;
+async function executeClaimed(job) {
   let result = { error: "failed" };
   try {
+    if (["inspect", "cookies"].includes(job.action)) result = await inspectBrowser(job);
+    else if (job.action === "open") result = await openTarget(job);
+    else result = await requestInWorker(job);
+  } catch {
+    result = { error: "failed" };
+  }
+  try { await send({ op: "finish", id: job.id, result }); } catch { /* The request may have expired. */ }
+}
+
+async function claimAndStart(value) {
+  let job;
+  let claimed = false;
+  try {
     job = BrowserIdentity.validateJob(value);
-    if (!["check", "count"].includes(job.action)) return;
-    const site = siteForJob(job);
-    if (!(await siteIsGranted(site, snapshots))) return;
     const response = await send({ op: "claim", id: job.id });
     claimed = true;
     const claimedJob = BrowserIdentity.validateJob(response.job);
     if (JSON.stringify(claimedJob) !== JSON.stringify(job)) throw new Error("Invalid claim");
-    controller = new AbortController();
-    activeAutomatic.set(job.id, { site, controller });
-    if (!(await siteIsGranted(site, snapshots)) || controller.signal.aborted) throw new Error("Site permission removed");
-    result = await requestInWorker(job, controller);
+    executeClaimed(job).catch(() => {});
   } catch {
-    result = { error: "failed" };
-  } finally {
-    if (controller && activeAutomatic.get(job.id)?.controller === controller) activeAutomatic.delete(job.id);
     if (claimed) {
-      try { await send({ op: "finish", id: job.id, result }); } catch { /* The request may have expired. */ }
+      try { await send({ op: "finish", id: job.id, result: { error: "failed" } }); } catch { /* The request may have expired. */ }
     }
   }
-}
-
-function removedOriginMatches(site, patterns) {
-  return patterns.some(pattern => {
-    if (pattern === "<all_urls>") return true;
-    const match = /^(\*|https?|file):\/\/([^/]+)\//.exec(pattern);
-    if (!match) return true;
-    if (match[1] !== "*" && match[1] !== site.scheme) return false;
-    const hostname = match[2].replace(/:(?:\d+|\*)$/, "");
-    if (hostname === "*") return true;
-    if (hostname.startsWith("*.")) {
-      const suffix = hostname.slice(2);
-      return site.hostname === suffix || site.hostname.endsWith(`.${suffix}`);
-    }
-    return hostname === site.hostname;
-  });
 }
 
 async function scheduleReconnect() {
@@ -188,8 +181,6 @@ async function reconcileWatcher() {
     return;
   }
   watcherPort = port;
-  let snapshots = [];
-
   async function watchNext() {
     if (watcherPort !== port) return;
     const current = await grantedSites();
@@ -199,8 +190,7 @@ async function reconcileWatcher() {
       port.disconnect();
       return;
     }
-    snapshots = current;
-    port.postMessage({ op: "watch_sites", sites: current });
+    port.postMessage({ op: "watch_sites", sites: current, rest: true });
   }
 
   port.onMessage.addListener(message => {
@@ -210,9 +200,8 @@ async function reconcileWatcher() {
       return;
     }
     retrySeconds = 1;
-    const receivedSites = snapshots;
     (async () => {
-      if (message.job) await runAutomatic(message.job, receivedSites);
+      if (message.job) await claimAndStart(message.job);
       await watchNext();
     })().catch(() => failWatcher(port));
   });
@@ -236,9 +225,6 @@ chrome.permissions.onAdded.addListener(added => {
 });
 chrome.permissions.onRemoved.addListener(removed => {
   if (!removed.origins?.length) return;
-  for (const { site, controller } of activeAutomatic.values()) {
-    if (removedOriginMatches(site, removed.origins)) controller.abort();
-  }
   stopWatcher();
   reconcileWatcher().catch(() => {});
 });
@@ -315,6 +301,17 @@ async function inspectBrowser(job, windowId) {
 }
 
 async function openTarget(job, tabId, windowId) {
+  if (!Number.isInteger(windowId)) {
+    const windows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+    const targetWindow = windows.find(window => window.focused && !window.incognito) ||
+      windows.find(window => !window.incognito);
+    if (!targetWindow) return { error: "failed" };
+    windowId = targetWindow.id;
+  }
+  if (!Number.isInteger(tabId)) {
+    const tabs = await chrome.tabs.query({ active: true, windowId });
+    tabId = tabs[0]?.id;
+  }
   let tab;
   if (Number.isInteger(tabId)) {
     try {
@@ -342,51 +339,3 @@ async function openTarget(job, tabId, windowId) {
   await chrome.tabs.create({ url: target.href, windowId, active: true });
   return { opened: true };
 }
-
-async function executeAndFinish(tabId, windowId, displayed, sender) {
-  let job;
-  let claimed = false;
-  let result = { error: "failed" };
-  try {
-    if (!Number.isInteger(windowId)) throw new Error("Invalid window");
-    job = BrowserIdentity.validateJob(displayed);
-    const summaryAction = ["inspect", "cookies"].includes(job.action);
-    const window = await chrome.windows.get(windowId);
-    if (window.incognito || sender?.tab?.incognito || chrome.extension.inIncognitoContext) throw new Error("failed");
-    const granted = await chrome.permissions.contains(BrowserIdentity.permissionRequest(job));
-    if (!granted) {
-      await send({ op: "reject", id: job.id });
-      return false;
-    }
-    const response = await send({ op: "claim", id: job.id });
-    claimed = true;
-    const claimedJob = BrowserIdentity.validateJob(response.job);
-    if (JSON.stringify(claimedJob) !== JSON.stringify(job)) throw new Error("Invalid claim");
-    if (summaryAction) {
-      result = await inspectBrowser(job, windowId);
-    } else if (job.action === "open") {
-      result = await openTarget(job, tabId, windowId);
-    } else {
-      result = await requestInWorker(job);
-    }
-  } catch (error) {
-    result = { error: error.message === "tab_changed" ? "tab_changed" : "failed" };
-  }
-  if (!claimed) return false;
-  try {
-    await send({ op: "finish", id: job.id, result });
-    return !result.error;
-  } catch {
-    return false;
-  }
-}
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  const senderUrl = new URL(sender.url || "about:blank");
-  const allowedPage = senderUrl.protocol === "chrome-extension:" && senderUrl.host === chrome.runtime.id &&
-    ["/popup.html", "/approval.html"].includes(senderUrl.pathname);
-  if (sender.id !== chrome.runtime.id || !allowedPage) return false;
-  if (message?.type !== "execute") return false;
-  executeAndFinish(message.tabId, message.windowId, message.job, sender).then(ok => sendResponse({ ok }));
-  return true;
-});

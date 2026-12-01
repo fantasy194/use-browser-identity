@@ -22,6 +22,9 @@ WATCH_TIMEOUT_SECONDS = 8
 WATCH_POLL_INTERVAL_SECONDS = 0.25
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _ID = re.compile(r"[0-9a-f]{32}\Z")
+REST_METHODS = ("HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+# Chrome limits native host messages to 1 MiB. Leave room for the frame envelope.
+MAX_NATIVE_JOB_BYTES = 512 * 1024
 
 
 def log_unexpected(component: str, error: Exception) -> None:
@@ -159,7 +162,10 @@ def _connection() -> sqlite3.Connection:
                 site TEXT
             )"""
         )
-        for name, definition in (("delivery", "TEXT NOT NULL DEFAULT 'manual'"), ("site", "TEXT")):
+        for name, definition in (
+            ("delivery", "TEXT NOT NULL DEFAULT 'manual'"), ("site", "TEXT"),
+            ("method", "TEXT"), ("result_mode", "TEXT"), ("body", "TEXT"),
+        ):
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
             if name not in columns:
                 try:
@@ -184,7 +190,15 @@ def _connection() -> sqlite3.Connection:
 
 def _maintain(connection: sqlite3.Connection, now: float) -> None:
     connection.execute(
-        "UPDATE jobs SET state = 'expired' WHERE state IN ('pending', 'claimed') AND expires <= ?",
+        "UPDATE jobs SET state = 'unavailable', body = NULL WHERE state = 'awaiting_approval'"
+    )
+    connection.execute(
+        """UPDATE jobs SET state = 'completed', result = ?, body = NULL
+           WHERE state = 'claimed' AND delivery = 'rest' AND expires <= ?""",
+        (json.dumps({"error": "outcome_unknown"}), now),
+    )
+    connection.execute(
+        "UPDATE jobs SET state = 'expired', body = NULL WHERE state IN ('pending', 'claimed', 'awaiting_approval') AND expires <= ?",
         (now,),
     )
     connection.execute("DELETE FROM jobs WHERE expires <= ?", (now - RESULT_RETENTION_SECONDS,))
@@ -195,30 +209,62 @@ def _valid_id(job_id: str) -> bool:
 
 
 def _job(row: sqlite3.Row) -> dict:
-    return {key: row[key] for key in ("id", "origin", "action", "path")}
+    job = {key: row[key] for key in ("id", "origin", "action", "path")}
+    if row["action"] == "rest":
+        job["method"] = row["method"]
+        job["resultMode"] = row["result_mode"]
+        if row["body"] is not None:
+            job["body"] = row["body"]
+    return job
 
 
-def request(host: str, action: str, path: str | None = None, *, delivery: str = "manual") -> dict:
-    if action not in ("cookies", "inspect", "open", "check", "count"):
-        raise ValueError("action must be cookies, inspect, open, check, or count")
-    if delivery not in ("manual", "direct") or (delivery == "direct" and action not in ("check", "count")):
+def request(
+    host: str, action: str, path: str | None = None, *, delivery: str = "manual",
+    method: str | None = None, result_mode: str | None = None, body: str | None = None,
+) -> dict:
+    if action not in ("cookies", "inspect", "open", "check", "count", "rest"):
+        raise ValueError("invalid action")
+    if (
+        delivery not in ("manual", "direct", "rest")
+        or (delivery == "rest") != (action == "rest")
+    ):
         raise ValueError("invalid delivery for action")
-    origin = normalize_origin(host, allow_http=action in ("cookies", "inspect"))
+    if action == "rest":
+        if method not in REST_METHODS or result_mode not in ("status", "count"):
+            raise ValueError("invalid REST request")
+        if method == "HEAD" and (body is not None or result_mode == "count"):
+            raise ValueError("HEAD accepts neither a body nor count result")
+        if body is not None and not isinstance(body, str):
+            raise ValueError("body must be serialized JSON")
+    elif method is not None or result_mode is not None or body is not None:
+        raise ValueError("unexpected REST request parameters")
+    origin = normalize_origin(host, allow_http=True)
     path = validate_path(path, allow_fragment=action == "open")
     parsed = urlsplit(origin)
     hostname = parsed.hostname
     if ":" in hostname:
         hostname = f"[{hostname}]"
-    site = f"{parsed.scheme}://{hostname}" if delivery == "direct" else None
-    ttl = DIRECT_TTL_SECONDS if delivery == "direct" else REQUEST_TTL_SECONDS
+    site = f"{parsed.scheme}://{hostname}" if delivery in ("direct", "rest") else None
+    ttl = DIRECT_TTL_SECONDS if delivery in ("direct", "rest") else REQUEST_TTL_SECONDS
     now = time.time()
     job_id = uuid.uuid4().hex
+    if action == "rest":
+        job = {"id": job_id, "origin": origin, "action": action, "path": path, "method": method, "resultMode": result_mode}
+        if body is not None:
+            job["body"] = body
+        try:
+            size = len(json.dumps({"ok": True, "job": job}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        except UnicodeError as exc:
+            raise ValueError("body contains invalid Unicode") from exc
+        if size > MAX_NATIVE_JOB_BYTES:
+            raise ValueError("request is too large for the browser bridge")
     connection = _connection()
     try:
         _maintain(connection, now)
         connection.execute(
-            "INSERT INTO jobs (id, origin, action, path, state, created, expires, delivery, site) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
-            (job_id, origin, action, path, now, now + ttl, delivery, site),
+            """INSERT INTO jobs (id, origin, action, path, state, created, expires, delivery, site, method, result_mode, body)
+               VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)""",
+            (job_id, origin, action, path, now, now + ttl, delivery, site, method, result_mode, body),
         )
     finally:
         connection.close()
@@ -240,7 +286,10 @@ def result(job_id: str) -> dict:
 
 
 def _result_row(row: sqlite3.Row) -> dict:
-    response = {**_job(row), "state": row["state"]}
+    response = {key: row[key] for key in ("id", "origin", "action", "path")}
+    if row["action"] == "rest":
+        response.update(method=row["method"], resultMode=row["result_mode"])
+    response["state"] = row["state"]
     if row["result"] is not None:
         response["result"] = json.loads(row["result"])
     return response
@@ -253,7 +302,7 @@ def cancel_unclaimed_direct(job_id: str) -> dict:
     try:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(
-            "UPDATE jobs SET state = 'unavailable' WHERE id = ? AND state = 'pending' AND delivery = 'direct'",
+            "UPDATE jobs SET state = 'unavailable', body = NULL WHERE id = ? AND state = 'pending' AND delivery IN ('direct', 'rest')",
             (job_id,),
         )
         row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -266,19 +315,21 @@ def cancel_unclaimed_direct(job_id: str) -> dict:
         connection.close()
 
 
-def peek(origin: str | None = None) -> dict | None:
+def peek(origin: str | None = None, *, rest: bool = False) -> dict | None:
     if origin is not None:
         origin = normalize_origin(origin, allow_http=True)
+    if type(rest) is not bool:
+        raise ValueError("invalid REST capability")
     connection = _connection()
     try:
         _maintain(connection, time.time())
-        if origin is None:
-            row = connection.execute("SELECT * FROM jobs WHERE state = 'pending' AND delivery = 'manual' ORDER BY created, id LIMIT 1").fetchone()
-        else:
-            row = connection.execute(
-                "SELECT * FROM jobs WHERE state = 'pending' AND delivery = 'manual' AND origin = ? ORDER BY created, id LIMIT 1",
-                (origin,),
-            ).fetchone()
+        sql = "SELECT * FROM jobs WHERE state = 'pending' AND delivery = 'manual'"
+        arguments: list = []
+        if origin is not None:
+            sql += " AND origin = ?"
+            arguments.append(origin)
+        sql += " ORDER BY created, id LIMIT 1"
+        row = connection.execute(sql, arguments).fetchone()
         return _job(row) if row else None
     finally:
         connection.close()
@@ -301,22 +352,25 @@ def _watch_sites(sites: object) -> set[str]:
     return validated
 
 
-def watch_sites(sites: object, timeout: float = WATCH_TIMEOUT_SECONDS) -> dict | None:
-    """Wait for the oldest direct request on an authorized site."""
+def watch_sites(sites: object, timeout: float = WATCH_TIMEOUT_SECONDS, *, rest: bool = False) -> dict | None:
+    """Wait for a compatible direct request."""
+    if type(rest) is not bool:
+        raise ValueError("invalid REST capability")
     validated = _watch_sites(sites)
     deadline = time.monotonic() + timeout
     connection = _connection() if validated else None
     try:
         if validated:
-            sql = """SELECT id, origin, action, path, site FROM jobs INDEXED BY jobs_delivery_state_created
-                WHERE state = 'pending' AND delivery = 'direct' AND action IN ('check', 'count')
-                  AND expires > ? ORDER BY created, id"""
+            sql = """SELECT * FROM jobs INDEXED BY jobs_delivery_state_created
+                WHERE state = 'pending' AND
+                  ((delivery = 'direct') OR
+                   (? = 1 AND delivery = 'rest' AND action = 'rest'))
+                  AND expires > ? ORDER BY created, id LIMIT 1"""
         while True:
             if connection is not None:
-                rows = connection.execute(sql, (time.time(),)).fetchall()
-                for row in rows:
-                    if row["site"] in validated:
-                        return _job(row)
+                row = connection.execute(sql, (int(rest), time.time())).fetchone()
+                if row is not None:
+                    return _job(row)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -335,8 +389,7 @@ def claim(job_id: str) -> dict | None:
         now = time.time()
         _maintain(connection, now)
         changed = connection.execute(
-            """UPDATE jobs SET state = 'claimed', expires = max(expires, ?)
-               WHERE id = ? AND state = 'pending'""",
+            "UPDATE jobs SET state = 'claimed', expires = max(expires, ?) WHERE id = ? AND state = 'pending'",
             (now + EXECUTION_GRACE_SECONDS, job_id),
         ).rowcount
         row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone() if changed else None
@@ -356,18 +409,23 @@ def _valid_cookie_counts(total: object, http_only: object) -> bool:
     )
 
 
-def _validate_result(action: str, value: object) -> dict:
+def _validate_result(action: str, value: object, result_mode: str | None = None) -> dict:
     if not isinstance(value, dict):
         raise ValueError("invalid result")
     if set(value) == {"error"} and value["error"] in ("tab_changed", "failed"):
         return value
+    if action == "rest" and set(value) == {"error"} and value["error"] in ("api_not_granted", "outcome_unknown"):
+        return value
+    if action == "rest" and result_mode == "count" and set(value) == {"status", "error"}:
+        if value["error"] == "count_unavailable" and type(value["status"]) is int and 100 <= value["status"] <= 599:
+            return value
     if action == "open" and set(value) == {"opened"} and value["opened"] is True:
         return value
-    if action == "check" and set(value) == {"status"}:
+    if (action == "check" or (action == "rest" and result_mode == "status")) and set(value) == {"status"}:
         status = value["status"]
         if type(status) is int and 100 <= status <= 599:
             return value
-    if action == "count" and set(value) == {"status", "count"}:
+    if (action == "count" or (action == "rest" and result_mode == "count")) and set(value) == {"status", "count"}:
         status, count = value["status"], value["count"]
         if type(status) is int and 200 <= status <= 299 and type(count) is int and 0 <= count <= 1000000000:
             return value
@@ -405,12 +463,12 @@ def finish(job_id: str, value: object) -> bool:
     try:
         connection.execute("BEGIN IMMEDIATE")
         _maintain(connection, time.time())
-        row = connection.execute("SELECT action FROM jobs WHERE id = ? AND state = 'claimed'", (job_id,)).fetchone()
+        row = connection.execute("SELECT action, result_mode FROM jobs WHERE id = ? AND state = 'claimed'", (job_id,)).fetchone()
         if row is None:
             connection.execute("COMMIT")
             return False
-        clean_result = _validate_result(row["action"], value)
-        connection.execute("UPDATE jobs SET state = 'completed', result = ? WHERE id = ?", (json.dumps(clean_result), job_id))
+        clean_result = _validate_result(row["action"], value, row["result_mode"])
+        connection.execute("UPDATE jobs SET state = 'completed', result = ?, body = NULL WHERE id = ?", (json.dumps(clean_result), job_id))
         connection.execute("COMMIT")
         return True
     except Exception:
@@ -427,7 +485,7 @@ def reject(job_id: str) -> bool:
     try:
         _maintain(connection, time.time())
         changed = connection.execute(
-            "UPDATE jobs SET state = 'rejected' WHERE id = ? AND state = 'pending'", (job_id,)
+            "UPDATE jobs SET state = 'rejected', body = NULL WHERE id = ? AND state IN ('pending', 'awaiting_approval')", (job_id,)
         ).rowcount
         return bool(changed)
     finally:

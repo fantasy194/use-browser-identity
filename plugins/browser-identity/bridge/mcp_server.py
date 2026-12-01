@@ -17,19 +17,24 @@ TOOLS = [
     {
         "name": "browser_request",
         "description": (
-            "Request a same-origin browser GET using either url or both host and path, and wait up to 12 seconds. "
-            "Chrome executes requests for sites granted by the user through Chrome's site permissions. "
+            "Send an HTTP request in Chrome using either url or both host and path, and wait up to 12 seconds. "
+            "Chrome executes the request in the background with its current browser session. "
             "status returns the HTTP status; count returns the length of a JSON array or items array. "
-            "If Chrome does not receive the request within 12 seconds it expires without execution. "
-            "If claimed, use browser_action_result with its id."
+            "An unclaimed request expires without execution. "
+            "If claimed, use browser_action_result with its id. If the outcome is unknown, do not retry before checking the server."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "Full HTTPS URL (HTTP for loopback), including an optional query. Fragments are ignored. Supply on its own instead of host and path."},
-                "host": {"type": "string", "description": "Hostname or HTTPS origin. HTTP is supported for loopback."},
+                "url": {"type": "string", "description": "Full HTTP or HTTPS URL, including an optional query. Fragments are ignored. Supply on its own instead of host and path."},
+                "host": {"type": "string", "description": "Hostname or HTTP/HTTPS origin."},
                 "path": {"type": "string", "description": "Same-origin absolute path, optionally with a query string."},
                 "result": {"type": "string", "enum": ["status", "count"], "default": "status"},
+                "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], "default": "GET"},
+                "body": {
+                    "type": ["object", "array", "string", "number", "boolean", "null"],
+                    "description": "Optional JSON value. Sent as application/json. Omit for GET or HEAD.",
+                },
             },
             "additionalProperties": False,
         },
@@ -38,7 +43,7 @@ TOOLS = [
         "name": "request_browser_action",
         "description": (
             "Request a Chrome action using an existing browser session. "
-            "cookies reports counts of stored cookies matching the selected URL without loading a page. Counts are permission-scoped; parent-domain cookies can be hidden with a child-host grant. "
+            "cookies reports counts of stored cookies matching the selected URL without loading a page. "
             "inspect reports total and HttpOnly cookie counts, localStorage and sessionStorage counts, "
             "and whether storage was read from an existing same-origin tab or was unavailable. It never opens a target tab. "
             "For cookies and inspect, path selects the URL used to match cookies and defaults to /. "
@@ -52,7 +57,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "host": {"type": "string", "description": "Hostname or origin, defaulting to HTTPS. HTTP is accepted for cookies and inspect, or for loopback hosts with any action."},
+                "host": {"type": "string", "description": "Hostname or HTTP/HTTPS origin, defaulting to HTTPS."},
                 "action": {"type": "string", "enum": ["cookies", "inspect", "open", "check", "count"]},
                 "path": {"type": "string", "description": "Same-origin absolute path, optionally with a query string. For cookies and inspect it selects the cookie URL; defaults to /."},
             },
@@ -91,14 +96,38 @@ def _wait_for_result(job_id: str, wait_seconds: float) -> dict:
         time.sleep(min(0.5, remaining))
 
 
+def _explain_result(result: dict) -> dict:
+    state = result["state"]
+    if state == "claimed":
+        result["nextStep"] = "请求正在处理，请用 browser_action_result 查询同一请求。"
+    elif state == "rejected":
+        result["nextStep"] = "请求已拒绝，未执行。"
+    elif state == "unavailable":
+        result["nextStep"] = "请求未执行，请检查 Chrome 连接后再请求。"
+    elif state == "expired":
+        result["nextStep"] = (
+            "请求未被 Chrome 领取，已过期且未执行。" if result.get("action") == "rest"
+            else "请求已过期，未取得完成回执。"
+        )
+    elif state == "completed" and result.get("action") == "rest":
+        outcome = result.get("result", {}).get("error")
+        if outcome == "outcome_unknown":
+            result["nextStep"] = "执行结果未知，请先核对服务端状态，避免重复提交。"
+        elif outcome == "count_unavailable":
+            result["nextStep"] = "已收到 HTTP 响应，但无法计算数量。请先核对服务端结果，再决定是否重试。"
+        elif outcome == "failed":
+            result["nextStep"] = "请求未发送，请检查 Chrome 连接。"
+    return result
+
+
 def _request_target(arguments: dict) -> tuple[str, str]:
-    fields = set(arguments) - {"result"}
+    fields = set(arguments) - {"result", "method", "body"}
     if fields == {"host", "path"}:
         if not isinstance(arguments["path"], str):
             raise ValueError("path must be a same-origin absolute path")
         return arguments["host"], arguments["path"]
     if fields != {"url"}:
-        raise ValueError("browser_request requires either url or both host and path, and accepts result")
+        raise ValueError("browser_request requires either url or both host and path, and accepts method, body, and result")
 
     url = arguments["url"]
     if not isinstance(url, str) or url != url.strip() or any(ord(c) < 32 or ord(c) == 127 for c in url):
@@ -124,19 +153,33 @@ def _call_tool(params: object) -> dict:
         mode = arguments.get("result", "status")
         if mode not in ("status", "count"):
             raise ValueError("result must be status or count")
-        action = "check" if mode == "status" else "count"
-        job = queue_store.request(host, action, path, delivery="direct")
+        method = arguments.get("method", "GET")
+        if not isinstance(method, str) or method not in ("GET", *queue_store.REST_METHODS):
+            raise ValueError("method must be GET, HEAD, POST, PUT, PATCH, DELETE, or OPTIONS")
+        if method in ("GET", "HEAD") and "body" in arguments:
+            raise ValueError(f"{method} does not accept a body")
+        if method == "HEAD" and mode == "count":
+            raise ValueError("HEAD does not support count")
+        if method == "GET":
+            action = "check" if mode == "status" else "count"
+            job = queue_store.request(host, action, path, delivery="direct")
+        else:
+            body = None
+            if "body" in arguments:
+                try:
+                    body = json.dumps(arguments["body"], ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("body must be a valid JSON value") from exc
+            job = queue_store.request(
+                host, "rest", path, delivery="rest", method=method, result_mode=mode, body=body,
+            )
         result = _wait_for_result(job["id"], BROWSER_REQUEST_WAIT_SECONDS)
         if result["state"] == "pending":
             result = queue_store.cancel_unclaimed_direct(job["id"])
-        if result["state"] in ("expired", "unavailable"):
-            result["nextStep"] = "未执行，请检查 Chrome 连接及目标站点权限后再请求。"
-        elif result["state"] == "claimed":
-            result["nextStep"] = "This request is running; call browser_action_result with its id."
     elif name == "request_browser_action":
         if not {"host", "action"}.issubset(arguments) or not set(arguments).issubset({"host", "action", "path"}):
             raise ValueError("request_browser_action requires host and action, and accepts path")
-        result = queue_store.request(arguments["host"], arguments["action"], arguments.get("path"))
+        result = queue_store.request(arguments["host"], arguments["action"], arguments.get("path"), delivery="direct")
     elif name == "browser_action_result":
         if "id" not in arguments or not set(arguments).issubset({"id", "wait_seconds"}):
             raise ValueError("browser_action_result requires id and accepts wait_seconds")
@@ -146,7 +189,7 @@ def _call_tool(params: object) -> dict:
         result = _wait_for_result(arguments["id"], wait)
     else:
         raise ValueError("unknown tool")
-    return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+    return {"content": [{"type": "text", "text": json.dumps(_explain_result(result), ensure_ascii=False)}]}
 
 
 def dispatch(message: object) -> dict | None:
@@ -165,7 +208,7 @@ def dispatch(message: object) -> dict | None:
             result = {
                 "protocolVersion": version if version in SUPPORTED_VERSIONS else PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "browser-identity", "version": "0.3.3"},
+                "serverInfo": {"name": "browser-identity", "version": "0.4.2"},
             }
         elif method == "ping":
             result = {}

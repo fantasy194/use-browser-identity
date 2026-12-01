@@ -46,6 +46,9 @@ def discover(executable, environment):
             status = request(2, "mcpServerStatus/list", {})
             entry = next(server for server in status["data"] if server.get("pluginId") == PLUGIN)
             assert set(entry["tools"]) == {"request_browser_action", "browser_action_result", "browser_request"}, entry
+            properties = entry["tools"]["browser_request"]["inputSchema"]["properties"]
+            assert set(properties["method"]["enum"]) == {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+            assert set(properties["body"]["type"]) == {"object", "array", "string", "number", "boolean", "null"}
         finally:
             server.stdin.close()
             try:

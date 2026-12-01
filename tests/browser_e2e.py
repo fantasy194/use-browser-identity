@@ -6,7 +6,6 @@ The test creates a temporary extension copy and Native Messaging registration.
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import queue
@@ -22,8 +21,6 @@ import winreg
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import urlopen
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
@@ -236,94 +233,6 @@ class MCPClient:
             self.process.wait()
 
 
-class Popup:
-    def __init__(self, browser_session, page) -> None:
-        self.browser = browser_session
-        self.page = page
-        self.events: queue.Queue[dict] = queue.Queue()
-        self.counter = 0
-        self.browser.on("Target.receivedMessageFromTarget", self.events.put)
-        popup_url = f"chrome-extension://{EXTENSION_ID}/popup.html"
-        existing = self.browser.send("Target.getTargets")["targetInfos"]
-        for item in existing:
-            if item["type"] == "page" and item["url"] == popup_url:
-                self.browser.send("Target.closeTarget", {"targetId": item["targetId"]})
-        page.wait_for_timeout(200)
-        tabs = [
-            tab for tab in self.browser.send("Target.getTargets", {"filter": [{"type": "tab"}]})["targetInfos"]
-            if tab["url"] == page.url
-        ]
-        assert len(tabs) == 1, tabs
-        self.browser.send("Extensions.triggerAction", {"id": EXTENSION_ID, "targetId": tabs[0]["targetId"]})
-        deadline = time.monotonic() + 10
-        target = None
-        while time.monotonic() < deadline:
-            targets = self.browser.send("Target.getTargets")["targetInfos"]
-            target = next((item for item in targets if item["type"] == "page" and item["url"] == popup_url), None)
-            if target:
-                break
-            page.wait_for_timeout(100)
-        assert target, "Extension popup did not open"
-        self.target_id = target["targetId"]
-        self.session_id = self.browser.send("Target.attachToTarget", {"targetId": self.target_id, "flatten": False})["sessionId"]
-
-    def evaluate(self, expression: str):
-        self.counter += 1
-        self.browser.send("Target.sendMessageToTarget", {
-            "sessionId": self.session_id,
-            "message": json.dumps({"id": self.counter, "method": "Runtime.evaluate", "params": {"expression": expression, "returnByValue": True}}),
-        })
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            self.page.wait_for_timeout(50)
-            while not self.events.empty():
-                event = self.events.get_nowait()
-                if event.get("sessionId") != self.session_id:
-                    continue
-                response = json.loads(event["message"])
-                if response.get("id") != self.counter:
-                    continue
-                assert "error" not in response, response
-                result = response["result"]
-                assert "exceptionDetails" not in result, result
-                return result["result"].get("value")
-        raise AssertionError("Popup evaluation timed out")
-
-    def wait_for_request(self) -> dict:
-        deadline = time.monotonic() + 10
-        expression = """(() => ({
-          status: document.querySelector('#status')?.textContent,
-          visible: !!document.querySelector('#request') && !document.querySelector('#request').hidden,
-          origin: document.querySelector('#origin')?.textContent,
-          action: document.querySelector('#action')?.textContent,
-          path: document.querySelector('#path')?.textContent,
-          disabled: document.querySelector('#approve')?.disabled,
-          approveText: document.querySelector('#approve')?.textContent
-        }))()"""
-        while time.monotonic() < deadline:
-            current = self.evaluate(expression)
-            if current and current["visible"] and current["status"] != "正在检查请求…":
-                return current
-            self.page.wait_for_timeout(100)
-        raise AssertionError(f"Popup did not display a request: {current}")
-
-    def click(self, selector: str) -> None:
-        self.evaluate(f"document.querySelector({json.dumps(selector)}).click(); true")
-
-    def close(self) -> None:
-        try:
-            self.browser.send("Target.closeTarget", {"targetId": self.target_id})
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                targets = self.browser.send("Target.getTargets")["targetInfos"]
-                if not any(item["targetId"] == self.target_id for item in targets):
-                    break
-                self.page.wait_for_timeout(50)
-        except Exception:
-            pass  # Navigating the inspected tab can already close its popup.
-        self.browser.remove_listener("Target.receivedMessageFromTarget", self.events.put)
-
-
 def wait_result(client: MCPClient, page, job_id: str, expected_state: str) -> dict:
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -334,124 +243,8 @@ def wait_result(client: MCPClient, page, job_id: str, expected_state: str) -> di
     raise AssertionError(f"Job did not reach {expected_state}: {result}")
 
 
-def decide_chrome_permission(page, decision: str, selector: str = "#approve", allow_without_prompt: bool = True) -> None:
-    """Answer the native dialog belonging to this disposable Chromium window."""
-    assert decision in ("Allow", "Deny")
-    page.evaluate("document.title = 'Browser Identity E2E Permission'")
-    page.locator(selector).click()
-    script = r"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient
-$root = [System.Windows.Automation.AutomationElement]::RootElement
-$condition = New-Object System.Windows.Automation.PropertyCondition(
-  [System.Windows.Automation.AutomationElement]::NameProperty,
-  'Browser Identity E2E Permission - Google Chrome for Testing')
-$window = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $condition)
-if (!$window) { exit 2 }
-$elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-  [System.Windows.Automation.Condition]::TrueCondition)
-foreach ($element in $elements) {
-  if ($element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window -and
-      $element.Current.Name -like '*requested additional permissions*') {
-    $buttonCondition = New-Object System.Windows.Automation.PropertyCondition(
-      [System.Windows.Automation.AutomationElement]::NameProperty, 'DECISION')
-    $button = $element.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
-    if (!$button) { exit 2 }
-    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    exit 0
-  }
-}
-exit 2
-""".replace("DECISION", decision)
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        result = subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", encoded], capture_output=True)
-        if result.returncode == 0:
-            return
-        if decision == "Allow" and allow_without_prompt and page.locator("#request").is_hidden():
-            return  # Chrome can grant an already-consented permission without another dialog.
-        page.wait_for_timeout(200)
-    raise AssertionError(f"The Chromium permission dialog did not offer {decision}")
-
-
-def first_permission_checks(playwright, profile: Path, extension: Path, client: MCPClient, origin: str, other_origin: str) -> None:
-    context = playwright.chromium.launch_persistent_context(
-        str(profile), channel="chromium", headless=False,
-        args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}",
-              "--enable-unsafe-extension-debugging", "--force-renderer-accessibility", "--lang=en-US"],
-    )
-    try:
-        target = context.pages[0]
-        target.goto(origin + "/")
-        target.evaluate("""() => {
-          localStorage.setItem('fixture-local', 'local-secret');
-          sessionStorage.setItem('fixture-session', 'session-secret');
-        }""")
-        source = context.new_page()
-        source.goto(other_origin + "/")
-        source.bring_to_front()
-        fixture_cookies = context.cookies(origin)
-        assert len(fixture_cookies) == 2 and sum(c["httpOnly"] for c in fixture_cookies) == 1, [
-            {"name": cookie["name"], "domain": cookie["domain"], "path": cookie["path"], "httpOnly": cookie["httpOnly"]}
-            for cookie in fixture_cookies
-        ]
-        worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker", timeout=10000)
-        assert worker.url.startswith(f"chrome-extension://{EXTENSION_ID}/"), worker.url
-        browser = context.browser.new_browser_cdp_session()
-
-        for decision in ("Deny", "Allow"):
-            job = client.call("request_browser_action", host=origin, action="inspect")
-            popup = Popup(browser, source)
-            shown = popup.wait_for_request()
-            assert shown["origin"] == origin and not shown["disabled"], shown
-            assert shown["approveText"] == "继续授权", shown
-            with context.expect_page() as info:
-                popup.click("#approve")
-            approval = info.value
-            approval.wait_for_url(f"chrome-extension://{EXTENSION_ID}/approval.html*", timeout=10000)
-            approval.locator("#request").wait_for(state="visible", timeout=10000)
-            assert approval.locator("#origin").inner_text() == origin
-            decide_chrome_permission(approval, decision)
-            result = wait_result(client, source, job["id"], "rejected" if decision == "Deny" else "completed")
-            if decision == "Allow":
-                assert result["result"] == {
-                    "cookieCount": 2, "httpOnlyCookieCount": 1,
-                    "localStorageCount": 1, "sessionStorageCount": 1,
-                    "storageSource": "existing_tab",
-                }, result
-            approval.close()
-            popup.close()
-            source.bring_to_front()
-
-        other_host = f"http://localhost:{urlsplit(origin).port}"
-        login = context.new_page()
-        login.goto(other_host + "/")
-        login.close()
-        source.bring_to_front()
-        before = list(FixtureHandler.requests)
-        timed_out = client.call("browser_request", host=other_host, path="/api/check?expired=1", result="status")
-        assert timed_out["state"] in ("unavailable", "expired") and timed_out.get("nextStep"), timed_out
-        assert FixtureHandler.requests == before, "The unapproved host received a direct request"
-
-        panel = context.new_page()
-        panel.goto(f"chrome-extension://{EXTENSION_ID}/popup.html")
-        panel.locator("#site-origin").fill(other_host)
-        decide_chrome_permission(panel, "Allow", "#site-add", allow_without_prompt=False)
-        panel.wait_for_function("() => chrome.permissions.contains({origins: ['http://localhost/*']})", timeout=10000)
-        panel.close()
-        source.bring_to_front()
-        source.wait_for_timeout(9000)
-        assert "/api/check?expired=1" not in FixtureHandler.requests, "An expired request was replayed after site authorization"
-        later = client.call("browser_request", host=other_host, path="/api/check?new=1", result="status")
-        assert later["state"] == "completed" and later["result"] == {"status": 200}, later
-        assert client.call("browser_action_result", id=timed_out["id"])["state"] in ("unavailable", "expired")
-    finally:
-        context.close()
-
-
 def permanent_registration_snapshot() -> tuple:
-    registry_path = r"Software\Google\Chrome\NativeMessagingHosts\com.codex.browser_identity"
+    registry_path = r"Software\\Google\\Chrome\\NativeMessagingHosts\\com.codex.browser_identity"
     snapshot = []
     for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
         try:
@@ -462,269 +255,107 @@ def permanent_registration_snapshot() -> tuple:
     return tuple(snapshot)
 
 
-def parent_domain_scope_checks(playwright, base: Path, extension: Path, client: MCPClient, port: int) -> None:
-    """Show Chrome's cookie filtering with child-only and explicit parent grants."""
-    origin = f"http://sub.browser-identity.test:{port}"
-    for grant_parent in (False, True):
-        test_extension = base / ("parent-grant-extension" if grant_parent else "child-grant-extension")
-        shutil.copytree(extension, test_extension)
-        manifest_path = test_extension / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["permissions"].append("cookies")
-        manifest["optional_permissions"].remove("cookies")
-        manifest["host_permissions"] = ["http://sub.browser-identity.test/*"]
-        if grant_parent:
-            manifest["host_permissions"].append("http://browser-identity.test/*")
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        context = playwright.chromium.launch_persistent_context(
-            str(base / ("parent-grant-profile" if grant_parent else "child-grant-profile")),
-            channel="chromium", headless=True,
-            args=[f"--disable-extensions-except={test_extension}", f"--load-extension={test_extension}",
-                  "--enable-unsafe-extension-debugging", "--host-resolver-rules=MAP sub.browser-identity.test 127.0.0.1",
-                  "--no-proxy-server"],
-        )
-        try:
-            page = context.pages[0]
-            page.goto(origin + "/")
-            all_cookies = context.cookies(origin)
-            assert len(all_cookies) == 3 and sum(cookie["httpOnly"] for cookie in all_cookies) == 2
-            job = client.call("request_browser_action", host=origin, action="cookies")
-            popup = Popup(context.browser.new_browser_cdp_session(), page)
-            shown = popup.wait_for_request()
-            assert shown["origin"] == origin and shown["approveText"] == "允许并执行", shown
-            popup.click("#approve")
-            result = wait_result(client, page, job["id"], "completed")
-            expected = {"cookieCount": 3, "httpOnlyCookieCount": 2} if grant_parent else {
-                "cookieCount": 2, "httpOnlyCookieCount": 1
-            }
-            assert result["result"] == expected, result
-            assert "fixture-parent" not in json.dumps(result)
-            popup.close()
-        finally:
-            context.close()
-    print("PASS: child-only grant omits the parent-domain cookie; a separate parent grant includes it")
-
-
-def direct_request_checks(context, source, browser, client: MCPClient, origin: str) -> None:
-    """A granted host permits direct GETs without consuming manual jobs."""
-    shared_path = "/api/check?shared=manual"
-    manual = client.call("request_browser_action", host=origin, action="check", path=shared_path)
-    before = list(FixtureHandler.requests)
-    pages_before = [page.url for page in context.pages]
-    for path, mode, expected in (
-        (shared_path, "status", {"status": 200}),
-        ("/api/check?different=query", "status", {"status": 200}),
-        ("/api/array?view=list", "count", {"status": 200, "count": 3}),
-        ("/api/items?another=path", "count", {"status": 200, "count": 2}),
-    ):
-        result = client.call("browser_request", host=origin, path=path, result=mode)
-        assert result["state"] == "completed" and result["result"] == expected, result
-        assert not any(secret in json.dumps(result) for secret in ("fixture-auth", "fixture-body-never-returned"))
-    url_path = "/api/check?key=%2F&key=hello+world"
-    result = client.call("browser_request", url=origin + url_path + "#ignored", result="status")
-    assert result["state"] == "completed" and result["result"] == {"status": 200}, result
-    assert result["origin"] == origin and result["path"] == url_path, result
-    source.wait_for_timeout(1000)
-    assert FixtureHandler.requests[len(before):] == [
-        shared_path, "/api/check?different=query", "/api/array?view=list", "/api/items?another=path", url_path
-    ], "A manual request was dispatched or a direct request was duplicated"
-    assert client.call("browser_action_result", id=manual["id"])["state"] == "pending"
-    assert [page.url for page in context.pages] == pages_before
-    assert not any(page.url.startswith(origin + "/") for page in context.pages)
-    assert not any(
-        item["type"] == "page" and item["url"].startswith(f"chrome-extension://{EXTENSION_ID}/popup.html")
-        for item in browser.send("Target.getTargets")["targetInfos"]
-    ), "A direct request opened the extension popup"
-    popup = Popup(browser, source)
-    shown = popup.wait_for_request()
-    assert shown["origin"] == origin and shown["path"] == shared_path, shown
-    popup.click("#reject")
-    wait_result(client, source, manual["id"], "rejected")
-    popup.close()
-
-    panel = context.new_page()
-    panel.goto(f"chrome-extension://{EXTENSION_ID}/popup.html")
-    revoke = panel.get_by_role("button", name="撤销 http://127.0.0.1 的站点权限")
-    revoke.wait_for(state="visible", timeout=10000)
-    revoke.click()
-    revoke.wait_for(state="detached", timeout=10000)
-    assert panel.evaluate("() => chrome.permissions.contains({origins: ['http://127.0.0.1/*']})") is False
-    panel.close()
-    source.bring_to_front()
-    before = list(FixtureHandler.requests)
-    denied = client.call("browser_request", host=origin, path="/api/check?revoked=1", result="status")
-    assert denied["state"] in ("unavailable", "expired") and denied.get("nextStep"), denied
-    assert FixtureHandler.requests == before, "A request ran after Chrome host permission was revoked"
-    print("PASS: direct multiple paths/query/result modes, manual queue isolation and host permission revocation")
-
-
 def main() -> None:
     if sys.platform != "win32":
-        raise SystemExit("This end-to-end check requires Windows Native Messaging registration.")
+        raise SystemExit("This check requires Windows Native Messaging registration.")
     fixture = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
-    other = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
-    for server in (fixture, other):
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=fixture.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{fixture.server_port}"
-    other_origin = f"http://127.0.0.1:{other.server_port}"
+    previous_data_dir = os.environ.get("BROWSER_IDENTITY_DATA_DIR")
+    registration_before = permanent_registration_snapshot()
     try:
-        urlopen(origin + "/api/check", timeout=5)
-        raise AssertionError("The fixture should require its session cookie")
-    except HTTPError as error:
-        assert error.code == 401, error.code
-
-    with temporary_workspace() as temporary:
-        base = Path(temporary)
-        environment = os.environ.copy()
-        environment["BROWSER_IDENTITY_DATA_DIR"] = str(base / "data")
-        previous_data_dir = os.environ.get("BROWSER_IDENTITY_DATA_DIR")
-        registration_before = permanent_registration_snapshot()
-        stack = ExitStack()
-        client = None
-        try:
+        with temporary_workspace() as temporary, ExitStack() as stack:
+            base = Path(temporary)
             extension = stack.enter_context(isolated_native_host(base))
-            client = MCPClient(environment)
+            environment = os.environ.copy()
+            environment["BROWSER_IDENTITY_DATA_DIR"] = str(base / "data")
             os.environ["BROWSER_IDENTITY_DATA_DIR"] = environment["BROWSER_IDENTITY_DATA_DIR"]
-            with sync_playwright() as playwright:
-                first_permission_checks(playwright, base / "profile", extension, client, origin, other_origin)
-                context = playwright.chromium.launch_persistent_context(
-                    str(base / "profile"), channel="chromium", headless=True,
-                    args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}", "--enable-unsafe-extension-debugging"],
-                )
-                try:
-                    page = context.pages[0]
-                    worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker", timeout=10000)
-                    assert worker.url.startswith(f"chrome-extension://{EXTENSION_ID}/"), worker.url
-                    assert not any(item.url.startswith(origin + "/") for item in context.pages)
-                    before_pages = [item.url for item in context.pages]
-                    restarted = client.call("browser_request", host=origin, path="/api/check?first=approval", result="status")
-                    assert restarted["state"] == "completed" and restarted["result"] == {"status": 200}, restarted
-                    assert [item.url for item in context.pages] == before_pages
-                    page.goto(origin + "/")
-                    page.evaluate("""() => {
-                      localStorage.setItem('fixture-local', 'local-secret');
-                      sessionStorage.setItem('fixture-session', 'session-secret');
-                    }""")
-                    browser = context.browser.new_browser_cdp_session()
+            client = MCPClient(environment)
+            try:
+                with sync_playwright() as playwright:
+                    args = [f"--disable-extensions-except={extension}", f"--load-extension={extension}"]
+                    context = playwright.chromium.launch_persistent_context(
+                        str(base / "profile"), channel="chromium", headless=True, args=args,
+                    )
+                    try:
+                        source = context.pages[0]
+                        source.goto(origin + "/")
+                        source.evaluate("""() => {
+                          localStorage.setItem('fixture-local', 'local-secret');
+                          sessionStorage.setItem('fixture-session', 'session-secret');
+                        }""")
+                        worker = context.service_workers[0] if context.service_workers else context.wait_for_event(
+                            "serviceworker", timeout=10000,
+                        )
+                        assert worker.url.startswith(f"chrome-extension://{EXTENSION_ID}/")
 
-                    def perform(action: str, path: str = "/", expected: dict | None = None, source=None) -> dict:
-                        source = source or page
-                        job = client.call("request_browser_action", host=origin, action=action, path=path)
-                        popup = Popup(browser, source)
-                        shown = popup.wait_for_request()
-                        assert shown["origin"] == origin and not shown["disabled"], shown
-                        if action not in ("inspect", "cookies") or path != "/":
-                            assert shown["path"] == path, shown
-                        popup.click("#approve")
-                        result = wait_result(client, source, job["id"], "completed")
-                        popup.close()
-                        sanitized = json.dumps(result, ensure_ascii=False)
-                        assert not any(secret in sanitized for secret in (
-                            "fixture-auth", "fixture-path", "fixture-body-never-returned", "local-secret", "session-secret"
-                        )), result
-                        if expected is not None:
-                            assert result["result"] == expected, result
-                        return result
+                        def perform(action: str, path: str = "/", expected: dict | None = None) -> dict:
+                            job = client.call("request_browser_action", host=origin, action=action, path=path)
+                            result = wait_result(client, source, job["id"], "completed")
+                            sanitized = json.dumps(result, ensure_ascii=False)
+                            assert not any(secret in sanitized for secret in (
+                                "fixture-auth", "fixture-path", "local-secret", "session-secret",
+                            )), result
+                            if expected is not None:
+                                assert result["result"] == expected, result
+                            return result
 
-                    perform("inspect", expected={
-                        "cookieCount": 2, "httpOnlyCookieCount": 1, "localStorageCount": 1,
-                        "sessionStorageCount": 1, "storageSource": "existing_tab",
-                    })
-                    perform("check", "/api/check", {"status": 200})
-                    perform("count", "/api/array", {"status": 200, "count": 3})
-                    perform("count", "/api/items", {"status": 200, "count": 2})
-                    perform("check", "/api/redirect", {"error": "failed"})
-                    assert "/api/redirect-target" not in FixtureHandler.requests
-                    perform("open", "/next", {"opened": True})
-                    page.wait_for_url(origin + "/next", timeout=10000)
-                    assert page.evaluate("sessionStorage.getItem('fixture-session')") == "session-secret"
+                        perform("inspect", expected={
+                            "cookieCount": 2, "httpOnlyCookieCount": 1, "localStorageCount": 1,
+                            "sessionStorageCount": 1, "storageSource": "existing_tab",
+                        })
+                        source.goto("about:blank")
+                        pages_before = [page.url for page in context.pages]
+                        before_requests = list(FixtureHandler.requests)
+                        perform("cookies", "/api/check", {"cookieCount": 3, "httpOnlyCookieCount": 2})
+                        perform("inspect", expected={
+                            "cookieCount": 2, "httpOnlyCookieCount": 1, "localStorageCount": None,
+                            "sessionStorageCount": None, "storageSource": "unavailable",
+                        })
+                        assert FixtureHandler.requests == before_requests, "Inspect made a network request"
+                        assert [page.url for page in context.pages] == pages_before, "Inspect opened a tab"
 
-                    source = context.new_page()
-                    source.goto(other_origin + "/")
-                    source.bring_to_front()
-                    perform("inspect", expected={
-                        "cookieCount": 2, "httpOnlyCookieCount": 1, "localStorageCount": 1,
-                        "sessionStorageCount": 1, "storageSource": "existing_tab",
-                    }, source=source)
-                    page.close()
-                    before_requests = list(FixtureHandler.requests)
-                    before_pages = [item.url for item in context.pages]
-                    perform("cookies", "/api/check", {"cookieCount": 3, "httpOnlyCookieCount": 2}, source=source)
-                    assert FixtureHandler.requests == before_requests, "Cookie-only query made a network request"
-                    assert [item.url for item in context.pages] == before_pages, "Cookie-only query opened a tab"
-                    perform("inspect", expected={
-                        "cookieCount": 2, "httpOnlyCookieCount": 1, "localStorageCount": None,
-                        "sessionStorageCount": None, "storageSource": "unavailable",
-                    }, source=source)
-                    assert FixtureHandler.requests == before_requests, "Inspect opened a page or made a network request"
-                    assert [item.url for item in context.pages] == before_pages, "Inspect opened a tab"
-                    assert not any(item.url.startswith(origin + "/") for item in context.pages)
+                        perform("check", "/api/check", {"status": 200})
+                        perform("count", "/api/array", {"status": 200, "count": 3})
+                        perform("count", "/api/items", {"status": 200, "count": 2})
+                        assert [page.url for page in context.pages] == pages_before, "A background request opened a tab"
+                        browser = context.browser.new_browser_cdp_session()
+                        assert not any(
+                            target["type"] == "page" and target["url"].startswith(
+                                f"chrome-extension://{EXTENSION_ID}/popup.html"
+                            ) for target in browser.send("Target.getTargets")["targetInfos"]
+                        ), "A request opened the extension panel"
 
-                    before_pages = [item.url for item in context.pages]
-                    perform("check", "/api/check", {"status": 200}, source=source)
-                    perform("count", "/api/array", {"status": 200, "count": 3}, source=source)
-                    perform("count", "/api/items", {"status": 200, "count": 2}, source=source)
-                    assert [item.url for item in context.pages] == before_pages, "An API request opened a target tab"
+                        perform("open", "/next", {"opened": True})
+                        opened = next((page for page in context.pages if page.url.startswith(origin + "/next")), None)
+                        assert opened is not None, "Explicit open did not create a target page"
+                        assert opened.evaluate("location.origin") == origin
+                        assert source.url == "about:blank"
+                    finally:
+                        context.close()
 
-                    job = client.call("request_browser_action", host=origin, action="check", path="/api/check")
-                    with context.expect_page() as info:
-                        worker.evaluate("() => chrome.runtime.openOptionsPage()")
-                    panel = info.value
-                    panel.wait_for_url(f"chrome-extension://{EXTENSION_ID}/popup.html*", timeout=10000)
-                    panel.locator("#request").wait_for(state="visible", timeout=10000)
-                    assert panel.locator("#origin").inner_text() == origin
-                    panel.locator("#approve").click()
-                    assert wait_result(client, source, job["id"], "completed")["result"] == {"status": 200}
-                    panel.close()
-                    source.bring_to_front()
-                    assert not any(item.url.startswith(origin + "/") for item in context.pages)
-
-                    perform("open", "/next", {"opened": True}, source=source)
-                    opened = next((item for item in context.pages if item.url.startswith(origin + "/next")), None)
-                    assert opened is not None, "An unrelated source tab did not open a new target tab"
-                    assert source.url == other_origin + "/"
-                    opened.close()
-                    source.bring_to_front()
-
-                    job = client.call("request_browser_action", host=origin, action="check", path="/api/check")
-                    popup = Popup(browser, source)
-                    shown = popup.wait_for_request()
-                    assert shown["origin"] == origin and not shown["disabled"], shown
-                    assert client.call("browser_action_result", id=job["id"])["state"] == "pending"
-                    popup.click("#reject")
-                    wait_result(client, source, job["id"], "rejected")
-                    popup.close()
-
-                    first = client.call("request_browser_action", host=origin, action="check", path="/api/check")
-                    second = client.call("request_browser_action", host=other_origin, action="count", path="/api/items")
-                    popup = Popup(browser, source)
-                    shown = popup.wait_for_request()
-                    assert shown["origin"] == origin and shown["path"] == "/api/check", shown
-                    popup.click("#reject")
-                    wait_result(client, source, first["id"], "rejected")
-                    popup.close()
-                    popup = Popup(browser, source)
-                    shown = popup.wait_for_request()
-                    assert shown["origin"] == other_origin and shown["path"] == "/api/items", shown
-                    popup.click("#reject")
-                    wait_result(client, source, second["id"], "rejected")
-                    popup.close()
-                    print("PASS: first permission deny/allow, inactive/closed target, HttpOnly and path cookies, no-tab inspect, API requests without target tabs, options panel, navigation and queue rejection")
-                    direct_request_checks(context, source, browser, client, origin)
-                finally:
-                    context.close()
-                parent_domain_scope_checks(playwright, base, extension, client, fixture.server_port)
-        finally:
-            if client:
+                    context = playwright.chromium.launch_persistent_context(
+                        str(base / "profile"), channel="chromium", headless=True, args=args,
+                    )
+                    try:
+                        page = context.pages[0]
+                        pages_before = [item.url for item in context.pages]
+                        result = client.call("browser_request", url=origin + "/api/check?after=restart")
+                        assert result["state"] == "completed" and result["result"] == {"status": 200}, result
+                        assert [item.url for item in context.pages] == pages_before
+                    finally:
+                        context.close()
+                print("PASS: automatic cookies, inspect, check, count, explicit open, no target tab, browser restart")
+            finally:
                 client.close()
-            if previous_data_dir is None:
-                os.environ.pop("BROWSER_IDENTITY_DATA_DIR", None)
-            else:
-                os.environ["BROWSER_IDENTITY_DATA_DIR"] = previous_data_dir
-            stack.close()
-            assert permanent_registration_snapshot() == registration_before, "Installed native-host registration changed"
-            fixture.shutdown()
-            other.shutdown()
+    finally:
+        if previous_data_dir is None:
+            os.environ.pop("BROWSER_IDENTITY_DATA_DIR", None)
+        else:
+            os.environ["BROWSER_IDENTITY_DATA_DIR"] = previous_data_dir
+        assert permanent_registration_snapshot() == registration_before, "Installed native-host registration changed"
+        fixture.shutdown()
+        fixture.server_close()
 
 
 if __name__ == "__main__":

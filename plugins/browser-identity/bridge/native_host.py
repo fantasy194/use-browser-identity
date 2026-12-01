@@ -17,16 +17,16 @@ def handle(message: object) -> dict:
     if not isinstance(message, dict):
         return {"ok": False, "error": "invalid_message"}
     operation = message.get("op")
-    if operation == "watch_sites" and set(message) == {"op", "sites"}:
+    if operation == "watch_sites" and set(message) in ({"op", "sites"}, {"op", "sites", "rest"}):
         try:
-            return {"ok": True, "job": queue_store.watch_sites(message["sites"])}
+            return {"ok": True, "job": queue_store.watch_sites(message["sites"], rest=message.get("rest", False))}
         except ValueError:
             return {"ok": False, "error": "invalid_message"}
-    if operation == "peek" and set(message) in ({"op"}, {"op", "origin"}):
+    if operation == "peek" and set(message) in ({"op"}, {"op", "origin"}, {"op", "rest"}, {"op", "origin", "rest"}):
         if "origin" in message and not isinstance(message["origin"], str):
             return {"ok": False, "error": "invalid_message"}
         try:
-            job = queue_store.peek(message.get("origin"))
+            job = queue_store.peek(message.get("origin"), rest=message.get("rest", False))
         except ValueError:
             return {"ok": False, "error": "invalid_message"}
         return {"ok": True, "job": job}
