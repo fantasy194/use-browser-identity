@@ -520,9 +520,13 @@ def direct_request_checks(context, source, browser, client: MCPClient, origin: s
         result = client.call("browser_request", host=origin, path=path, result=mode)
         assert result["state"] == "completed" and result["result"] == expected, result
         assert not any(secret in json.dumps(result) for secret in ("fixture-auth", "fixture-body-never-returned"))
+    url_path = "/api/check?key=%2F&key=hello+world"
+    result = client.call("browser_request", url=origin + url_path + "#ignored", result="status")
+    assert result["state"] == "completed" and result["result"] == {"status": 200}, result
+    assert result["origin"] == origin and result["path"] == url_path, result
     source.wait_for_timeout(1000)
     assert FixtureHandler.requests[len(before):] == [
-        shared_path, "/api/check?different=query", "/api/array?view=list", "/api/items?another=path"
+        shared_path, "/api/check?different=query", "/api/array?view=list", "/api/items?another=path", url_path
     ], "A manual request was dispatched or a direct request was duplicated"
     assert client.call("browser_action_result", id=manual["id"])["state"] == "pending"
     assert [page.url for page in context.pages] == pages_before

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from urllib.parse import urlsplit
 
 import queue_store
 
@@ -16,7 +17,7 @@ TOOLS = [
     {
         "name": "browser_request",
         "description": (
-            "Request a same-origin browser GET and wait up to 12 seconds. "
+            "Request a same-origin browser GET using either url or both host and path, and wait up to 12 seconds. "
             "Chrome executes requests for sites granted by the user through Chrome's site permissions. "
             "status returns the HTTP status; count returns the length of a JSON array or items array. "
             "If Chrome does not receive the request within 12 seconds it expires without execution. "
@@ -25,11 +26,11 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "url": {"type": "string", "description": "Full HTTPS URL (HTTP for loopback), including an optional query. Fragments are ignored. Supply on its own instead of host and path."},
                 "host": {"type": "string", "description": "Hostname or HTTPS origin. HTTP is supported for loopback."},
                 "path": {"type": "string", "description": "Same-origin absolute path, optionally with a query string."},
                 "result": {"type": "string", "enum": ["status", "count"], "default": "status"},
             },
-            "required": ["host", "path"],
             "additionalProperties": False,
         },
     },
@@ -90,21 +91,41 @@ def _wait_for_result(job_id: str, wait_seconds: float) -> dict:
         time.sleep(min(0.5, remaining))
 
 
+def _request_target(arguments: dict) -> tuple[str, str]:
+    fields = set(arguments) - {"result"}
+    if fields == {"host", "path"}:
+        if not isinstance(arguments["path"], str):
+            raise ValueError("path must be a same-origin absolute path")
+        return arguments["host"], arguments["path"]
+    if fields != {"url"}:
+        raise ValueError("browser_request requires either url or both host and path, and accepts result")
+
+    url = arguments["url"]
+    if not isinstance(url, str) or url != url.strip() or any(ord(c) < 32 or ord(c) == 127 for c in url):
+        raise ValueError("url must be an absolute HTTP or HTTPS URL")
+    # Fragments identify a location in a document and never reach the HTTP server.
+    target = url.partition("#")[0]
+    parsed = urlsplit(target)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("url must be an absolute HTTP or HTTPS URL")
+    path = parsed.path or "/"
+    if "?" in target:
+        path += "?" + parsed.query
+    return f"{parsed.scheme}://{parsed.netloc}", path
+
+
 def _call_tool(params: object) -> dict:
     if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
         raise ValueError("invalid tool call")
     name = params.get("name")
     arguments = params.get("arguments", {})
     if name == "browser_request":
-        if not {"host", "path"}.issubset(arguments) or not set(arguments).issubset({"host", "path", "result"}):
-            raise ValueError("browser_request requires host and path, and accepts result")
-        if not isinstance(arguments["path"], str):
-            raise ValueError("path must be a same-origin absolute path")
+        host, path = _request_target(arguments)
         mode = arguments.get("result", "status")
         if mode not in ("status", "count"):
             raise ValueError("result must be status or count")
         action = "check" if mode == "status" else "count"
-        job = queue_store.request(arguments["host"], action, arguments["path"], delivery="direct")
+        job = queue_store.request(host, action, path, delivery="direct")
         result = _wait_for_result(job["id"], BROWSER_REQUEST_WAIT_SECONDS)
         if result["state"] == "pending":
             result = queue_store.cancel_unclaimed_direct(job["id"])
@@ -144,7 +165,7 @@ def dispatch(message: object) -> dict | None:
             result = {
                 "protocolVersion": version if version in SUPPORTED_VERSIONS else PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "browser-identity", "version": "0.3.2"},
+                "serverInfo": {"name": "browser-identity", "version": "0.3.3"},
             }
         elif method == "ping":
             result = {}

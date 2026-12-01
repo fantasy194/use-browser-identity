@@ -488,6 +488,38 @@ for index in range(40):
         with self.assertRaises(ValueError):
             mcp_server._call_tool({"name": "browser_request", "arguments": {"host": "example.com", "path": None}})
 
+    def test_browser_request_accepts_full_url_and_preserves_query(self):
+        examples = (
+            ("https://EXAMPLE.com:443", "https://example.com", "/"),
+            ("https://example.com?key=%2F&key=hello+world#ignored", "https://example.com", "/?key=%2F&key=hello+world"),
+            ("https://example.com/api%2Fv1?x=1&x=2#part", "https://example.com", "/api%2Fv1?x=1&x=2"),
+            ("http://127.0.0.1:8080/api", "http://127.0.0.1:8080", "/api"),
+        )
+        for url, expected_origin, expected_path in examples:
+            with self.subTest(url=url), patch.object(mcp_server, "BROWSER_REQUEST_WAIT_SECONDS", 0):
+                response = mcp_server._call_tool({"name": "browser_request", "arguments": {"url": url}})
+                job = json.loads(response["content"][0]["text"])
+                self.assertEqual(job["origin"], expected_origin)
+                self.assertEqual(job["path"], expected_path)
+                self.assertEqual(job["state"], "unavailable")
+
+        invalid_arguments = (
+            {},
+            {"url": "example.com/api"},
+            {"url": "ftp://example.com/api"},
+            {"url": "http://example.com/api"},
+            {"url": "https://user:password@example.com/api"},
+            {"url": "https://example.com/api", "host": "example.com", "path": "/api"},
+            {"url": "https://example.com/api", "host": "example.com"},
+            {"url": "https://example.com/api", "path": "/api"},
+            {"url": None},
+            {"host": "example.com"},
+            {"path": "/api"},
+        )
+        for arguments in invalid_arguments:
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                mcp_server._call_tool({"name": "browser_request", "arguments": arguments})
+
     def test_stdio_and_native_messaging_round_trip(self):
         messages = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},

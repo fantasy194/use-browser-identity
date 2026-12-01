@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "browser-identity",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "按站点查看 Chrome 存储概况，由扩展后台调用已授权的 GET 接口并向 Codex 返回结果。",
   "extensions": {
     "com.openai": {

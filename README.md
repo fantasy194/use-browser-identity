@@ -1,6 +1,6 @@
 # 使用浏览器身份
 
-在 Codex 中指定 host 和接口，Chrome 扩展在后台发送 GET，并按浏览器规则携带 Cookie。请求和结果通过本机 Native Messaging 传递。日常调用不需要打开网站、点扩展或操作确认面板。
+在 Codex 中粘贴完整的接口 URL，Chrome 扩展会在后台发送 GET，并按浏览器规则携带 Cookie。请求和结果通过本机 Native Messaging 传递。日常调用不需要打开网站、点扩展或操作确认面板。
 
 ## 直接发起请求
 
@@ -9,7 +9,9 @@ Chrome 已授予扩展访问目标站点的权限时，可在 Codex 中直接说
 | Codex 工具调用 | 结果示例 |
 | --- | --- |
 | `browser_request({"host":"portal.example.com","path":"/api/me","result":"status"})` | `{"status":200}` |
-| `browser_request({"host":"portal.example.com","path":"/api/orders?state=open","result":"count"})` | `{"status":200,"count":3}` |
+| `browser_request({"url":"https://portal.example.com/api/orders?state=open","result":"count"})` | `{"status":200,"count":3}` |
+
+可以传完整的 `url`，也可以分别传 `host` 和 `path`。URL 中的查询字符串会随请求发送，`#` 后的页面片段会被忽略。
 
 保持当前普通配置的 Chrome 正在运行即可。工具在同一次调用中等待约 12 秒；成功时返回 `state: "completed"` 和结果。如果 Chrome 已领取但仍在执行，可以用返回的 id 查询回执。等待窗口内没有扩展领取的直接请求会过期，恢复连接或后来授权都不会补发它。
 
@@ -26,7 +28,7 @@ codex.exe plugin add browser-identity@browser-identity-local
 1. 在 Chrome 地址栏打开 `chrome://extensions`，开启「开发者模式」，点击「加载已解压的扩展程序」，选择本仓库下的 `plugins/browser-identity/chrome`。可以将「使用浏览器身份」固定到工具栏，或在扩展详情中打开「扩展程序选项」作为独立请求面板。已有面板点击「刷新请求」即可查看队列中的下一项。
 2. 在新的 Codex 对话里选择「使用浏览器身份」并描述操作。安装目录和仓库请保留在原位置，本机宿主的启动脚本会引用它们。
 
-升级已安装的副本时，先更新本仓库，再运行 `codex.exe plugin add browser-identity@browser-identity-local`。在 Chrome 扩展管理页重新加载「使用浏览器身份」，确认版本为 0.3.2，然后在新的 Codex 对话中使用 `browser_request`。已有的精确站点权限会自动用于后台 GET。
+升级已安装的副本时，先更新本仓库，再运行 `codex.exe plugin add browser-identity@browser-identity-local`。完整 URL 入参由 Codex 插件 0.3.3 提供，兼容 Chrome 扩展 0.3.2。在新的 Codex 对话中使用 `browser_request` 即可。已有的精确站点权限会自动用于后台 GET。
 
 ## 使用示例
 
